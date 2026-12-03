@@ -15,24 +15,48 @@ import { WebSocketServer } from "ws";
 
 const port = Number(process.argv[2] ?? process.env.MOCK_HA_PORT ?? 8123);
 
+const DIMMABLE = { supported_color_modes: ["brightness"] };
+const ONOFF = { supported_color_modes: ["onoff"] };
+const fixtures = [
+  ["light.living_room_ceiling", "Ceiling light", "Living Room", "on", { brightness: 180, ...DIMMABLE }],
+  ["light.living_room_lamp", "Floor lamp", "Living Room", "off", DIMMABLE],
+  ["media_player.living_room_tv", "TV", "Living Room", "playing", { volume_level: 0.3, supported_features: 1 | 4 | 32 | 256 | 16384 }],
+  ["fan.living_room_fan", "Ceiling fan", "Living Room", "off", { percentage: 0, supported_features: 1 }],
+  ["light.kitchen", "Kitchen lights", "Kitchen", "off", DIMMABLE],
+  ["switch.coffee_maker", "Coffee maker", "Kitchen", "off", {}],
+  ["light.bedroom", "Bedside lamp", "Bedroom", "on", { brightness: 90, ...DIMMABLE }],
+  ["climate.bedroom", "Thermostat", "Bedroom", "heat", { temperature: 21, current_temperature: 20.5, min_temp: 7, max_temp: 22, supported_features: 1, hvac_modes: ["off", "heat"] }],
+  ["cover.bedroom_blinds", "Blinds", "Bedroom", "closed", { current_position: 0, supported_features: 1 | 2 | 8 }],
+  ["lock.front_door", "Front door", "Entrance", "locked", {}],
+  ["cover.garage_door", "Garage door", "Garage", "closed", { current_position: 0, supported_features: 1 | 2 }],
+  ["input_boolean.guest_mode", "Guest mode", null, "off", {}],
+  ["scene.movie_night", "Movie night", null, "scening", {}],
+  ["scene.good_morning", "Good morning", null, "scening", {}],
+  ["script.goodnight", "Goodnight", null, "off", {}],
+];
+
+// MOCK_HA_FIXTURE=edge adds data that stresses the glasses UI: a room with more than 20
+// devices, very long and non-Latin names, duplicate names, a heat/cool thermostat,
+// an on/off-only light, a fan without speeds and an unavailable device.
+if (process.env.MOCK_HA_FIXTURE === "edge") {
+  for (let i = 1; i <= 25; i++) {
+    fixtures.push([`switch.outlet_${i}`, `Outlet ${i}`, "Workshop", i % 3 === 0 ? "on" : "off", {}]);
+  }
+  fixtures.push(
+    ["light.very_long", "Extremely long light name that keeps going well past what fits on the glasses display", "Living Room", "off", DIMMABLE],
+    ["light.kueche", "Deckenlampe über der Kücheninsel mit Überlänge und Umlauten äöü", "Küche", "on", ONOFF],
+    ["light.jp", "リビングの照明", "リビング", "off", DIMMABLE],
+    ["light.jp_2", "寝室の照明", "寝室", "off", DIMMABLE],
+    ["switch.dup_a", "Lamp", "2-Car Garage", "off", {}],
+    ["switch.dup_b", "Lamp", "2-Car Garage", "on", {}],
+    ["climate.hall", "Hall heat pump", "Hall", "heat_cool", { target_temp_low: 19, target_temp_high: 24, min_temp: 16, max_temp: 30, supported_features: 2, hvac_modes: ["off", "heat_cool"] }],
+    ["fan.bathroom", "Bathroom fan", "Hall", "off", { supported_features: 0 }],
+    ["light.porch", "Porch light", "Hall", "unavailable", DIMMABLE]
+  );
+}
+
 const entities = new Map(
-  [
-    ["light.living_room_ceiling", "Ceiling light", "Living Room", "on", { brightness: 180 }],
-    ["light.living_room_lamp", "Floor lamp", "Living Room", "off", {}],
-    ["media_player.living_room_tv", "TV", "Living Room", "playing", { volume_level: 0.3 }],
-    ["fan.living_room_fan", "Ceiling fan", "Living Room", "off", { percentage: 0 }],
-    ["light.kitchen", "Kitchen lights", "Kitchen", "off", {}],
-    ["switch.coffee_maker", "Coffee maker", "Kitchen", "off", {}],
-    ["light.bedroom", "Bedside lamp", "Bedroom", "on", { brightness: 90 }],
-    ["climate.bedroom", "Thermostat", "Bedroom", "heat", { temperature: 21, current_temperature: 20.5 }],
-    ["cover.bedroom_blinds", "Blinds", "Bedroom", "closed", { current_position: 0 }],
-    ["lock.front_door", "Front door", "Entrance", "locked", {}],
-    ["cover.garage_door", "Garage door", "Garage", "closed", { current_position: 0 }],
-    ["input_boolean.guest_mode", "Guest mode", null, "off", {}],
-    ["scene.movie_night", "Movie night", null, "scening", {}],
-    ["scene.good_morning", "Good morning", null, "scening", {}],
-    ["script.goodnight", "Goodnight", null, "off", {}],
-  ].map(([id, name, area, state, attributes]) => [id, { id, name, area, state, attributes: { ...attributes } }])
+  fixtures.map(([id, name, area, state, attributes]) => [id, { id, name, area, state, attributes: { ...attributes } }])
 );
 
 const sockets = new Set();
@@ -77,6 +101,10 @@ function setState(e, state, attrs = {}) {
   };
   for (const ws of sockets) {
     if (ws.subscriptionId) ws.send(JSON.stringify({ ...event, id: ws.subscriptionId }));
+    if (ws.entitySub && ws.entitySub.ids.includes(e.id)) {
+      const diff = { "+": { s: e.state, a: attrs } };
+      ws.send(JSON.stringify({ type: "event", id: ws.entitySub.id, event: { c: { [e.id]: diff } } }));
+    }
   }
 }
 
@@ -117,7 +145,8 @@ function applyService(domain, service, data) {
         setState(e, "unlocked");
         break;
       case "set_temperature":
-        setState(e, e.state, { temperature: Number(data.temperature) });
+        if (data.temperature !== undefined) setState(e, e.state, { temperature: Number(data.temperature) });
+        else setState(e, e.state, { target_temp_low: Number(data.target_temp_low), target_temp_high: Number(data.target_temp_high) });
         break;
       case "set_hvac_mode":
         setState(e, String(data.hvac_mode));
@@ -156,7 +185,12 @@ const server = createServer(async (req, res) => {
           : (e.area ?? "__EVEN_NO_AREA__"),
       state: e.state,
       temperature: e.attributes.temperature ?? null,
+      target_temp_low: e.attributes.target_temp_low ?? null,
+      target_temp_high: e.attributes.target_temp_high ?? null,
       current_position: e.attributes.current_position ?? null,
+      supported_features: e.attributes.supported_features ?? null,
+      hvac_modes: e.attributes.hvac_modes ?? null,
+      supported_color_modes: e.attributes.supported_color_modes ?? null,
     }));
     cors(res);
     res.writeHead(200, { "Content-Type": "text/plain" });
@@ -199,6 +233,19 @@ wss.on("connection", (ws) => {
       }
       sockets.add(ws);
       ws.send(JSON.stringify({ type: "auth_ok", ha_version: "mock" }));
+      return;
+    }
+    if (msg.type === "subscribe_entities") {
+      const ids = Array.isArray(msg.entity_ids) ? msg.entity_ids : Array.from(entities.keys());
+      ws.entitySub = { id: msg.id, ids };
+      console.log(`  subscribe_entities (${ids.length} entities)`);
+      ws.send(JSON.stringify({ id: msg.id, type: "result", success: true, result: null }));
+      const a = {};
+      for (const id of ids) {
+        const e = entities.get(id);
+        if (e) a[id] = { s: e.state, a: { friendly_name: e.name, ...e.attributes } };
+      }
+      ws.send(JSON.stringify({ type: "event", id: msg.id, event: { a } }));
       return;
     }
     if (msg.type === "subscribe_events") {

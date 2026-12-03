@@ -5,19 +5,23 @@ import {
   discoverHomeAssistant,
   fetchEntityState,
   fetchLampState,
+  normalizeBaseUrl,
+  normalizeToken,
   haApiUrl,
   loadRoomsFromHomeAssistant as loadRoomsFromHomeAssistantApi,
 } from "./haApi";
-import { getGlassesMenuItems as buildMenuItems, resolveMenuIndex as resolveMenuIndexFromEvent } from "./menu";
+import { getGlassesMenuItems as buildMenuItems, pageMenuItems, resolveMenuIndex as resolveMenuIndexFromEvent } from "./menu";
 import {
   ACTION_DOMAINS,
   DEFAULT_DEVICE_DOMAINS,
   ENTITY_COMMANDS,
   ROOM_COMMANDS,
+  isCommandSupported,
   isEntityDomain,
   type EntityDomain,
   type Lamp,
   type LampCommand,
+  type MenuLevel,
   type Room,
 } from "./models";
 import {
@@ -95,6 +99,26 @@ let lastKnownListIndex = 0;
 let lastListIndexChangeTs = 0;
 let lastUndefinedClickDispatchTs = 0;
 let pendingConfirm: { key: string; untilTs: number } | null = null;
+let menuPage = 0;
+
+function setMenuLevel(level: MenuLevel): void {
+  if (state.glassesMenuLevel !== level) menuPage = 0;
+  state.glassesMenuLevel = level;
+  pendingConfirm = null;
+}
+
+function getVisibleMenu() {
+  const paged = pageMenuItems(getMenuItems(), menuPage, { prev: t("menu.prevPage"), next: t("menu.nextPage") });
+  menuPage = paged.page;
+  return paged;
+}
+
+// Wait briefly for fresh states so the next screen is accurate, but never let a slow
+// connection block navigation; the refresh keeps running and the WebSocket fills in the rest.
+async function refreshVisibleStatesBriefly(): Promise<void> {
+  const refresh = refreshVisibleLampStates(false).catch((error) => writeLog(`state refresh failed: ${toErrorText(error)}`));
+  await Promise.race([refresh, new Promise((resolve) => window.setTimeout(resolve, 1200))]);
+}
 
 dom.baseUrlInput.value = BOOTSTRAP_BASE_URL || localStorage.getItem(BASE_URL_STORAGE_KEY) || DEFAULT_BASE_URL;
 dom.tokenInput.value =
@@ -120,11 +144,11 @@ if (BOOTSTRAP_BASE_URL || BOOTSTRAP_HA_TOKEN) {
 }
 
 function getBaseUrl(): string {
-  return dom.baseUrlInput.value.trim().replace(/\/+$/, "");
+  return normalizeBaseUrl(dom.baseUrlInput.value);
 }
 
 function getToken(): string {
-  return dom.tokenInput.value.trim();
+  return normalizeToken(dom.tokenInput.value);
 }
 
 function hasBaseUrl(): boolean {
@@ -195,10 +219,17 @@ async function hydrateStorageFromBridge(): Promise<void> {
   }
 }
 
+let saveAppStateTimer: number | null = null;
+
+// State events can arrive in bursts (one per entity on connect), so batch the writes.
 function saveAppState(): void {
-  const serialized = saveAppStateToStorage(state, APP_STATE_STORAGE_KEY);
-  // Mirror app state to SDK storage so it can be recovered in host-driven environments.
-  void mirrorToBridgeStorage(APP_STATE_STORAGE_KEY, serialized);
+  if (saveAppStateTimer !== null) return;
+  saveAppStateTimer = window.setTimeout(() => {
+    saveAppStateTimer = null;
+    const serialized = saveAppStateToStorage(state, APP_STATE_STORAGE_KEY);
+    // Mirror app state to SDK storage so it can be recovered in host-driven environments.
+    void mirrorToBridgeStorage(APP_STATE_STORAGE_KEY, serialized);
+  }, 400);
 }
 
 function restoreAppState(): { rooms: Room[]; selectedRoomId: string; selectedLampId: string } | null {
@@ -281,7 +312,9 @@ function getLampDomain(lamp: Lamp): EntityDomain {
 function getEntityCommands(lamp: Lamp | undefined): LampCommand[] {
   if (!lamp) return [];
   const domain = getLampDomain(lamp);
-  return ENTITY_COMMANDS.filter((cmd) => !cmd.domains || cmd.domains.includes(domain)).map((cmd) => ({
+  return ENTITY_COMMANDS.filter(
+    (cmd) => (!cmd.domains || cmd.domains.includes(domain)) && isCommandSupported(lamp, cmd)
+  ).map((cmd) => ({
     ...cmd,
     label: localizeCommandLabel(cmd.id, cmd.label),
   }));
@@ -769,7 +802,7 @@ async function renderGlassesMenuUi(): Promise<void> {
   const created = await renderGlassesMenu(
     b,
     getHeaderText(),
-    getMenuItems(),
+    getVisibleMenu().visible,
     state.glassesUiCreated,
     currentToastText
   );
@@ -823,13 +856,12 @@ async function executeSelectedCommand(cmd: LampCommand, source: "web" | "glasses
   let extra: Record<string, unknown> | undefined;
   if (cmd.temperatureStep !== undefined) {
     // HA has no relative temperature service, so read the current target first.
-    const current = await fetchEntityState(getBaseUrl(), token, useHaProxy, lamp.pathPrefix);
-    const target = current?.attributes.temperature;
-    if (typeof target !== "number") {
+    const current = await fetchEntityState(getBaseUrl(), token, useHaProxy, lamp.pathPrefix).catch(() => null);
+    extra = current ? climateStepData(current.attributes, cmd.temperatureStep) : undefined;
+    if (!extra) {
       await notifyUser(t("status.noTargetTemp"), `${lamp.label}: ${t("status.noTargetTemp")}`, t("status.noTargetTemp"), 1600);
       return;
     }
-    extra = { temperature: target + cmd.temperatureStep };
   }
 
   const request = buildHaRequest(getBaseUrl(), useHaProxy, lamp, cmd, extra);
@@ -879,6 +911,22 @@ async function executeSelectedCommand(cmd: LampCommand, source: "web" | "glasses
   } finally {
     clearTimeout(timeout);
   }
+}
+
+// HA has no relative temperature service: shift the single target, or both ends of a heat/cool range,
+// and keep the result inside the device's min/max.
+function climateStepData(attributes: Record<string, unknown>, step: number): Record<string, unknown> | undefined {
+  const min = typeof attributes.min_temp === "number" ? attributes.min_temp : -Infinity;
+  const max = typeof attributes.max_temp === "number" ? attributes.max_temp : Infinity;
+  const clamp = (value: number) => Math.min(max, Math.max(min, value));
+  const target = attributes.temperature;
+  if (typeof target === "number") return { temperature: clamp(target + step) };
+  const low = attributes.target_temp_low;
+  const high = attributes.target_temp_high;
+  if (typeof low === "number" && typeof high === "number") {
+    return { target_temp_low: clamp(low + step), target_temp_high: clamp(high + step) };
+  }
+  return undefined;
 }
 
 async function executeRoomCommand(cmd: LampCommand, source: "web" | "glasses"): Promise<void> {
@@ -950,14 +998,13 @@ async function executeRoomCommand(cmd: LampCommand, source: "web" | "glasses"): 
     const groups = await Promise.all(requests);
     haReachability = "ok";
     updateHealthState();
-    if (cmd.service === "turn_off" || cmd.service === "turn_on" || cmd.brightnessPct !== undefined) {
+    // Dimming can switch a light off, so only plain on/off and "brighter" are safe to predict.
+    const predicted =
+      cmd.service === "turn_off" ? "OFF" : cmd.service === "turn_on" && (cmd.brightnessStepPct ?? 0) >= 0 ? "ON" : null;
+    if (predicted) {
       for (const lamps of groups) {
         for (const lamp of lamps) {
-          if (cmd.service === "turn_off") {
-            state.lampStateCache[lamp.pathPrefix] = "OFF";
-          } else {
-            state.lampStateCache[lamp.pathPrefix] = "ON";
-          }
+          state.lampStateCache[lamp.pathPrefix] = predicted;
         }
       }
       saveAppState();
@@ -1031,19 +1078,19 @@ async function goBackOneLevel(): Promise<void> {
     const room = getSelectedRoom(state);
     if (!room) return;
     if (room.lamps.length <= 1) {
-      state.glassesMenuLevel = "rooms";
+      setMenuLevel("rooms");
       stopStateSync();
     } else {
-      state.glassesMenuLevel = "lamps";
+      setMenuLevel("lamps");
       startStateSync();
-      await refreshVisibleLampStates(false);
+      await refreshVisibleStatesBriefly();
     }
     await renderGlassesMenuUi();
     return;
   }
   if (state.glassesMenuLevel === "lamps") {
     stopStateSync();
-    state.glassesMenuLevel = "rooms";
+    setMenuLevel("rooms");
     await renderGlassesMenuUi();
   }
 }
@@ -1052,16 +1099,24 @@ async function handleGlassesSelection(rawIndex: number, itemName: string): Promi
   if (rawIndex < 0 && !itemName) return;
   const normalizedItemName = itemName === "-" ? "" : itemName;
   const menuItems = getMenuItems();
-  let idx = resolveMenuIndexFromEvent(rawIndex, normalizedItemName, menuItems);
-  writeLog(`resolved menu index: raw=${rawIndex}, resolved=${idx}, level=${state.glassesMenuLevel}`);
-  if (idx < 0) return;
+  const { visible, slots } = getVisibleMenu();
+  const visibleIdx = resolveMenuIndexFromEvent(rawIndex, normalizedItemName, visible);
+  const slot = slots[visibleIdx];
+  writeLog(`resolved menu index: raw=${rawIndex}, resolved=${visibleIdx} (${String(slot)}), level=${state.glassesMenuLevel}`);
+  if (slot === undefined) return;
+  if (slot === "prev" || slot === "next") {
+    menuPage += slot === "next" ? 1 : -1;
+    await renderGlassesMenuUi();
+    return;
+  }
+  const idx = slot;
 
   if (state.glassesMenuLevel === "rooms") {
     // The last root item is always the manual HA refresh action.
     if (idx === menuItems.length - 1) {
       writeLog(t("log.refreshFromMenu"));
       await loadRoomsFromHomeAssistantAction();
-      state.glassesMenuLevel = "rooms";
+      setMenuLevel("rooms");
       await renderGlassesMenuUi();
       return;
     }
@@ -1077,14 +1132,14 @@ async function handleGlassesSelection(rawIndex: number, itemName: string): Promi
     syncSelectors();
     saveAppState();
     if (room.lamps.length <= 1 && !isSceneRoom(room)) {
-      state.glassesMenuLevel = "commands";
+      setMenuLevel("commands");
       suppressCommandSelectionUntilTs = Date.now() + 400;
       startStateSync();
-      await refreshVisibleLampStates(false);
+      await refreshVisibleStatesBriefly();
     } else {
-      state.glassesMenuLevel = "lamps";
+      setMenuLevel("lamps");
       startStateSync();
-      await refreshVisibleLampStates(false);
+      await refreshVisibleStatesBriefly();
     }
     await renderGlassesMenuUi();
     return;
@@ -1111,10 +1166,10 @@ async function handleGlassesSelection(rawIndex: number, itemName: string): Promi
       if (action) await executeSelectedCommand(action, "glasses");
       return;
     }
-    state.glassesMenuLevel = "commands";
+    setMenuLevel("commands");
     suppressCommandSelectionUntilTs = Date.now() + 400;
     startStateSync();
-    await refreshVisibleLampStates(false);
+    await refreshVisibleStatesBriefly();
     await renderGlassesMenuUi();
     return;
   }
@@ -1224,7 +1279,7 @@ async function deployLampUi(): Promise<void> {
   await ensureBridge();
   stopStateSync();
   state.glassesUiCreated = false;
-  state.glassesMenuLevel = "rooms";
+  setMenuLevel("rooms");
   await renderGlassesMenuUi();
   if (!hasRooms(state)) {
     setEmptyHeaderStatus(t("header.rooms.none"));
@@ -1280,11 +1335,13 @@ dom.lampSelectEl.addEventListener("change", () => {
 });
 
 dom.baseUrlInput.addEventListener("blur", () => {
+  dom.baseUrlInput.value = getBaseUrl();
   persistConfigDraft();
   updateHealthState();
 });
 
 dom.tokenInput.addEventListener("blur", () => {
+  dom.tokenInput.value = getToken();
   persistConfigDraft();
   updateHealthState();
 });

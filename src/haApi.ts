@@ -116,6 +116,35 @@ export function haApiUrl(baseUrl: string, isLocalDev: boolean, path: string): st
 
 type HaRequest = { method: "POST"; url: string; body: Record<string, unknown> };
 
+// Remote access (Nabu Casa) can stall; never let a request hang the glasses UI.
+export async function fetchWithTimeout(input: string, init: RequestInit = {}, timeoutMs = 8000): Promise<Response> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(input, { ...init, signal: controller.signal });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+// Accept what people paste: a dashboard link, a bare host, or a trailing slash. HA lives at the origin.
+export function normalizeBaseUrl(value: string): string {
+  const trimmed = value.trim();
+  if (!trimmed) return "";
+  const withScheme = /^[a-z][a-z0-9+.-]*:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`;
+  try {
+    const url = new URL(withScheme);
+    if (url.protocol !== "http:" && url.protocol !== "https:") return trimmed.replace(/\/+$/, "");
+    return url.origin;
+  } catch {
+    return trimmed.replace(/\/+$/, "");
+  }
+}
+
+export function normalizeToken(value: string): string {
+  return value.trim().replace(/^bearer\s+/i, "").trim();
+}
+
 function buildServiceBody(
   domain: EntityDomain,
   entityId: string | string[],
@@ -171,7 +200,7 @@ export async function fetchEntityState(
   entityId: string
 ): Promise<{ state: string; attributes: Record<string, unknown> } | null> {
   if (!token) return null;
-  const response = await fetch(haApiUrl(baseUrl, isLocalDev, `/api/states/${encodeURIComponent(entityId)}`), {
+  const response = await fetchWithTimeout(haApiUrl(baseUrl, isLocalDev, `/api/states/${encodeURIComponent(entityId)}`), {
     method: "GET",
     headers: { Authorization: `Bearer ${token}` },
   });
@@ -193,11 +222,9 @@ export async function fetchLampState(
   return normalizeEntityState(lamp.pathPrefix, result.state, result.attributes);
 }
 
-function normalizeId(value: string): string {
-  return value
-    .toLowerCase()
-    .replace(/[^a-z0-9]+/g, "_")
-    .replace(/^_+|_+$/g, "");
+function stringList(value: unknown): string[] | undefined {
+  if (!Array.isArray(value)) return undefined;
+  return value.filter((x): x is string => typeof x === "string");
 }
 
 function templateBlockForDomain(domain: EntityDomain, areaExpr: string): string {
@@ -210,7 +237,12 @@ function templateBlockForDomain(domain: EntityDomain, areaExpr: string): string 
   "area": ${areaExpr},
   "state": e.state,
   "temperature": e.attributes.temperature if e.attributes.temperature is defined else none,
-  "current_position": e.attributes.current_position if e.attributes.current_position is defined else none
+  "target_temp_low": e.attributes.target_temp_low if e.attributes.target_temp_low is defined else none,
+  "target_temp_high": e.attributes.target_temp_high if e.attributes.target_temp_high is defined else none,
+  "current_position": e.attributes.current_position if e.attributes.current_position is defined else none,
+  "supported_features": e.attributes.supported_features if e.attributes.supported_features is defined else none,
+  "hvac_modes": e.attributes.hvac_modes | list if e.attributes.hvac_modes is defined else none,
+  "supported_color_modes": e.attributes.supported_color_modes | list if e.attributes.supported_color_modes is defined else none
 } ] %}
 {% endfor %}`;
 }
@@ -245,14 +277,14 @@ ${blocks.join("\n")}
 {{ ns.items | tojson }}
 `.trim();
 
-  const response = await fetch(haApiUrl(baseUrl, isLocalDev, "/api/template"), {
+  const response = await fetchWithTimeout(haApiUrl(baseUrl, isLocalDev, "/api/template"), {
     method: "POST",
     headers: {
       "Content-Type": "application/json",
       Authorization: `Bearer ${token}`,
     },
     body: JSON.stringify({ template }),
-  });
+  }, 20000);
 
   if (!response.ok) {
     throw new Error(`HA template API failed: HTTP ${response.status}`);
@@ -275,15 +307,19 @@ ${blocks.join("\n")}
     const areaRaw = typeof row.area === "string" && row.area.trim() ? row.area.trim() : NO_AREA_TOKEN;
     const group: Bucket["group"] =
       areaRaw === SCENES_GROUP_TOKEN ? "scenes" : areaRaw === SCRIPTS_GROUP_TOKEN ? "scripts" : areaRaw === NO_AREA_TOKEN ? "none" : "area";
-    const label =
+    const roomLabel =
       group === "scenes" ? scenesGroupLabel : group === "scripts" ? scriptsGroupLabel : group === "none" ? noAreaLabel : areaRaw;
-    const bucket = byArea.get(areaRaw) ?? { label, lamps: [], group };
+    const bucket = byArea.get(areaRaw) ?? { label: roomLabel, lamps: [], group };
+    const label = row.name.trim() || row.entity_id;
     bucket.lamps.push({
-      id: normalizeId(row.entity_id),
-      label: row.name,
+      id: row.entity_id,
+      label,
       pathPrefix: row.entity_id,
       domain,
       initialState: normalizeEntityState(row.entity_id, row.state, row),
+      features: typeof row.supported_features === "number" ? row.supported_features : undefined,
+      hvacModes: stringList(row.hvac_modes),
+      colorModes: stringList(row.supported_color_modes),
     });
     byArea.set(areaRaw, bucket);
   }
@@ -291,7 +327,7 @@ ${blocks.join("\n")}
   // Real rooms first (alphabetical), then "No room", then scenes and scripts.
   const groupOrder: Record<Bucket["group"], number> = { area: 0, none: 1, scenes: 2, scripts: 3 };
   return Array.from(byArea.values())
-    .sort((a, b) => groupOrder[a.group] - groupOrder[b.group] || a.label.localeCompare(b.label))
+    .sort((a, b) => groupOrder[a.group] - groupOrder[b.group] || a.label.localeCompare(b.label, undefined, { numeric: true }))
     .map((bucket) => ({
       id:
         bucket.group === "scenes"
@@ -300,10 +336,10 @@ ${blocks.join("\n")}
             ? "scripts_group"
             : bucket.group === "none"
               ? "no_area"
-              : normalizeId(bucket.label),
+              : `area:${bucket.label}`,
       label: bucket.label,
       lamps: bucket.lamps
-        .sort((a, b) => a.label.localeCompare(b.label))
+        .sort((a, b) => a.label.localeCompare(b.label, undefined, { numeric: true }))
         .filter((lamp) => lamp.pathPrefix.trim() !== ""),
     }))
     .filter((room) => room.lamps.length > 0);
