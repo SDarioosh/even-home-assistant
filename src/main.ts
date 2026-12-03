@@ -19,6 +19,7 @@ import {
 import {
   LIBRARY_VIEWS,
   callAction,
+  MEDIA_FEATURE,
   canGroup,
   fetchLibrary,
   groupLeader,
@@ -30,6 +31,7 @@ import {
   nowPlayingLabel,
   parseMusicPlayers,
   playRequest,
+  supportsAny,
   transferRequest,
   volumePercent,
   volumeStepData,
@@ -138,9 +140,17 @@ let musicView: LibraryView | null = null;
 let musicItems: MusicItem[] = [];
 let musicTransferSources: MusicPlayer[] = [];
 let musicPollTimer: number | null = null;
+let musicPollInFlight = false;
+// The player-screen rows as last drawn: clicks resolve against these, because the rows depend on
+// the player's state, which can change between drawing the list and the click.
+let musicShownActions: MusicAction[] = [];
+let musicShownCandidates: MusicPlayer[] = [];
+// Bumped on every screen change, so a slow request can tell that the person has moved on.
+let menuSeq = 0;
 
 function setMenuLevel(level: MenuLevel): void {
   if (state.glassesMenuLevel !== level) menuPage = 0;
+  menuSeq += 1;
   state.glassesMenuLevel = level;
   pendingConfirm = null;
   if (level !== "music_player") stopMusicPoll();
@@ -917,6 +927,8 @@ function getMenuItems(): string[] {
 
 async function renderGlassesMenuUi(): Promise<void> {
   const b = await ensureBridge();
+  if (state.glassesMenuLevel === "music_player") musicShownActions = getMusicPlayerActions();
+  if (state.glassesMenuLevel === "music_group") musicShownCandidates = groupCandidates();
   const created = await renderGlassesMenu(
     b,
     getHeaderText(),
@@ -1372,6 +1384,8 @@ async function refreshMusicPlayers(token: string): Promise<void> {
   if (!dom.includeMusicEl.checked) return;
   try {
     musicPlayers = await loadMusicPlayers({ baseUrl: getBaseUrl(), token, isLocalDev: useHaProxy });
+    const ids = new Set(musicPlayers.map((p) => p.entityId));
+    musicPlayerStates = Object.fromEntries(Object.entries(musicPlayerStates).filter(([id]) => ids.has(id)));
     saveMusicPlayers();
     writeLog(`Music Assistant players: ${musicPlayers.length}`);
   } catch (error) {
@@ -1384,17 +1398,18 @@ type MusicAction = { id: string; label: string };
 // Fixed rows, so a volume or shuffle change doesn't rebuild the list and move the cursor;
 // what changes (track, volume, shuffle) is in the header.
 function getMusicPlayerActions(): MusicAction[] {
-  const actions: MusicAction[] = [
-    { id: "play_pause", label: t("music.playPause") },
-    { id: "next", label: t("music.next") },
-    { id: "previous", label: t("music.previous") },
-    { id: "volume_up", label: t("music.volumeUp") },
-    { id: "volume_down", label: t("music.volumeDown") },
-    { id: "shuffle", label: t("music.shuffle") },
-  ];
+  const attrs = musicPlayerState?.attributes ?? {};
+  const can = (bits: number) => supportsAny(attrs, bits);
+  const actions: MusicAction[] = [];
+  if (can(MEDIA_FEATURE.pause | MEDIA_FEATURE.play)) actions.push({ id: "play_pause", label: t("music.playPause") });
+  if (can(MEDIA_FEATURE.next)) actions.push({ id: "next", label: t("music.next") });
+  if (can(MEDIA_FEATURE.previous)) actions.push({ id: "previous", label: t("music.previous") });
+  if (can(MEDIA_FEATURE.volumeSet | MEDIA_FEATURE.volumeStep)) {
+    actions.push({ id: "volume_up", label: t("music.volumeUp") }, { id: "volume_down", label: t("music.volumeDown") });
+  }
+  if (can(MEDIA_FEATURE.shuffle)) actions.push({ id: "shuffle", label: t("music.shuffle") });
   for (const view of LIBRARY_VIEWS) actions.push({ id: `view:${view.id}`, label: musicViewLabel(view) });
   if (musicPlayers.length > 1) actions.push({ id: "move_here", label: t("music.moveHere") });
-  const attrs = musicPlayerState?.attributes ?? {};
   if (musicPlayers.length > 1 && canGroup(attrs)) actions.push({ id: "group", label: t("music.group") });
   // Shown only while grouped, so its row comes last and doesn't shift the rows above.
   if (isGrouped(musicPlayerId, attrs)) {
@@ -1421,7 +1436,7 @@ function getMusicMenuItems(): string[] {
         return `${truncateItem(p.name, 63 - new TextEncoder().encode(suffix).length)}${suffix}`;
       });
     case "music_player":
-      return getMusicPlayerActions().map((a) => a.label);
+      return musicShownActions.map((a) => a.label);
     case "music_library":
       return musicItems.length > 0 ? musicItems.map(musicItemLabel) : [t("music.empty")];
     case "music_transfer":
@@ -1431,7 +1446,10 @@ function getMusicMenuItems(): string[] {
       });
     case "music_group": {
       const members = currentGroupMembers();
-      return groupCandidates().map((p) => `${members.includes(p.entityId) ? "[x]" : "[ ]"} ${p.name}`);
+      return musicShownCandidates.map((p) => {
+        const off = musicPlayerStates[p.entityId]?.state === "unavailable" ? ` (${t("music.unavailable")})` : "";
+        return `${members.includes(p.entityId) ? "[x]" : "[ ]"} ${p.name}${off}`;
+      });
     }
     default:
       return [];
@@ -1483,8 +1501,12 @@ function currentGroupMembers(): string[] {
   return members.length > 0 ? members : groupMembers(attrs);
 }
 
+// The other speakers that can join a group (or are in this one already).
 function groupCandidates(): MusicPlayer[] {
-  return musicPlayers.filter((p) => p.entityId !== musicPlayerId);
+  const members = currentGroupMembers();
+  return musicPlayers.filter(
+    (p) => p.entityId !== musicPlayerId && (members.includes(p.entityId) || canGroup(musicPlayerStates[p.entityId]?.attributes ?? {}))
+  );
 }
 
 async function fetchMusicState(entityId: string): Promise<void> {
@@ -1512,15 +1534,29 @@ function startMusicPoll(): void {
   stopMusicPoll();
   musicPollTimer = window.setInterval(() => {
     if (state.glassesMenuLevel !== "music_player" || !musicPlayerId) return stopMusicPoll();
+    // On a slow link a read can take longer than the interval; don't pile them up.
+    if (musicPollInFlight) return;
+    musicPollInFlight = true;
     const before = getMusicHeaderText();
     void fetchMusicState(musicPlayerId)
       .then(async () => {
-        if (state.glassesMenuLevel === "music_player" && !isHeaderToastActive() && getMusicHeaderText() !== before) {
-          await renderHeaderStatus();
+        if (state.glassesMenuLevel !== "music_player") return;
+        // Grouped elsewhere, or the player now reports what it can do: the rows changed.
+        if (!sameActions(getMusicPlayerActions(), musicShownActions)) {
+          await runNav(renderGlassesMenuUi);
+          return;
         }
+        if (!isHeaderToastActive() && getMusicHeaderText() !== before) await renderHeaderStatus();
       })
-      .catch(() => undefined);
+      .catch(() => undefined)
+      .finally(() => {
+        musicPollInFlight = false;
+      });
   }, 4000);
+}
+
+function sameActions(a: MusicAction[], b: MusicAction[]): boolean {
+  return a.length === b.length && a.every((x, i) => x.id === b[i].id && x.label === b[i].label);
 }
 
 // Changes take a moment to show up in HA, so read the player again a little later.
@@ -1541,16 +1577,32 @@ async function openMusic(): Promise<void> {
     return;
   }
   setMenuLevel("music_players");
-  await fetchMusicStatesBriefly(players.map((p) => p.entityId));
+  await showMusicPlayersList();
+}
+
+// Draws the speaker list now (with whatever states arrived within 1.2 s) and again once the
+// slower ones are in, as long as the list is still open.
+async function showMusicPlayersList(): Promise<void> {
+  const seq = menuSeq;
+  const ids = visibleMusicPlayers().map((p) => p.entityId);
+  const all = Promise.all(ids.map((id) => fetchMusicState(id).catch(() => undefined)));
+  await Promise.race([all, new Promise((resolve) => window.setTimeout(resolve, 1200))]);
+  if (seq !== menuSeq) return;
+  const drawn = JSON.stringify(getMenuItems());
   await renderGlassesMenuUi();
+  void all.then(() => {
+    if (seq === menuSeq && JSON.stringify(getMenuItems()) !== drawn) void runNav(renderGlassesMenuUi);
+  });
 }
 
 async function openMusicPlayer(player: MusicPlayer): Promise<void> {
   musicPlayerId = player.entityId;
   musicPlayerState = musicPlayerStates[player.entityId] ?? null;
   setMenuLevel("music_player");
+  const seq = menuSeq;
   suppressCommandSelectionUntilTs = Date.now() + 400;
   await fetchMusicStatesBriefly([player.entityId]);
+  if (seq !== menuSeq) return;
   await renderGlassesMenuUi();
   startMusicPoll();
 }
@@ -1571,10 +1623,7 @@ async function musicGoBack(): Promise<void> {
     case "music_player":
       if (visibleMusicPlayers().length > 1) {
         setMenuLevel("music_players");
-        await renderGlassesMenuUi();
-        void fetchMusicStatesBriefly(visibleMusicPlayers().map((p) => p.entityId)).then(() => {
-          if (state.glassesMenuLevel === "music_players") void runNav(renderGlassesMenuUi);
-        });
+        await showMusicPlayersList();
         return;
       }
       setMenuLevel("rooms");
@@ -1602,6 +1651,7 @@ async function runMusicPlayerAction(action: MusicAction): Promise<void> {
   const conn = musicConn();
   const entity = { entity_id: player.entityId };
   const attrs = musicPlayerState?.attributes ?? {};
+  const seq = menuSeq;
 
   if (action.id.startsWith("view:")) {
     const view = LIBRARY_VIEWS.find((v) => `view:${v.id}` === action.id);
@@ -1612,7 +1662,13 @@ async function runMusicPlayerAction(action: MusicAction): Promise<void> {
     }
     await showHeaderToast(t("music.loading", { view: musicViewLabel(view) }), 20000);
     try {
-      musicItems = await fetchLibrary(conn, player.entry, view);
+      const items = await fetchLibrary(conn, player.entry, view);
+      // Went back (or elsewhere) while it loaded: don't jump into the list.
+      if (seq !== menuSeq) {
+        clearHeaderToast();
+        return;
+      }
+      musicItems = items;
       musicView = view;
       haReachability = "ok";
       updateHealthState();
@@ -1621,7 +1677,8 @@ async function runMusicPlayerAction(action: MusicAction): Promise<void> {
       suppressCommandSelectionUntilTs = Date.now() + 400;
       await renderGlassesMenuUi();
     } catch (error) {
-      await showMusicError(musicViewLabel(view), error);
+      if (seq !== menuSeq) clearHeaderToast();
+      else await showMusicError(musicViewLabel(view), error);
     }
     return;
   }
@@ -1629,9 +1686,18 @@ async function runMusicPlayerAction(action: MusicAction): Promise<void> {
   if (action.id === "move_here") {
     const others = musicPlayers.filter((p) => p.entityId !== player.entityId);
     await fetchMusicStatesBriefly(others.map((p) => p.entityId));
+    if (seq !== menuSeq) return;
+    // Speakers already playing together with this one play the same thing: nothing to move.
+    const sameGroup = new Set(currentGroupMembers());
     musicTransferSources = others.filter((p) => {
       const s = musicPlayerStates[p.entityId]?.state.toLowerCase();
-      return s === "playing" || s === "paused";
+      return (s === "playing" || s === "paused") && !sameGroup.has(p.entityId);
+    });
+    // A group plays one queue: list only its leader, not each of its speakers.
+    const listed = new Set(musicTransferSources.map((p) => p.entityId));
+    musicTransferSources = musicTransferSources.filter((p) => {
+      const leader = groupLeader(p.entityId, musicPlayerStates[p.entityId]?.attributes ?? {});
+      return leader === p.entityId || !listed.has(leader);
     });
     if (musicTransferSources.length === 0) {
       await showHeaderToast(t("music.noOtherPlayers"), 1800);
@@ -1645,6 +1711,7 @@ async function runMusicPlayerAction(action: MusicAction): Promise<void> {
 
   if (action.id === "group") {
     await fetchMusicStatesBriefly(musicPlayers.map((p) => p.entityId));
+    if (seq !== menuSeq) return;
     setMenuLevel("music_group");
     suppressCommandSelectionUntilTs = Date.now() + 400;
     await renderGlassesMenuUi();
@@ -1756,12 +1823,17 @@ async function handleMusicSelection(idx: number): Promise<void> {
     return;
   }
   if (level === "music_player") {
-    const action = getMusicPlayerActions()[idx];
+    const action = musicShownActions[idx];
     if (action) await runMusicPlayerAction(action);
     return;
   }
   const player = getMusicPlayer();
   if (!player) return;
+  const seq = menuSeq;
+  // After a slow call, go back to the player screen only if the person is still on this list.
+  const returnToPlayer = async () => {
+    if (seq === menuSeq) await backToMusicPlayer();
+  };
   if (level === "music_library") {
     const item = musicItems[idx];
     if (!item) return;
@@ -1770,7 +1842,7 @@ async function handleMusicSelection(idx: number): Promise<void> {
       haReachability = "ok";
       updateHealthState();
       writeLog(`music ${player.name}: play ${item.uri}`);
-      await backToMusicPlayer();
+      await returnToPlayer();
       await showHeaderToast(t("music.playing", { name: item.name }), 1500);
       refreshMusicHeaderLater(player.entityId, 1800);
     } catch (error) {
@@ -1779,8 +1851,12 @@ async function handleMusicSelection(idx: number): Promise<void> {
     return;
   }
   if (level === "music_group") {
-    const other = groupCandidates()[idx];
+    const other = musicShownCandidates[idx];
     if (!other) return;
+    if (musicPlayerStates[other.entityId]?.state === "unavailable" && !currentGroupMembers().includes(other.entityId)) {
+      await showHeaderToast(`${other.name}: ${t("music.unavailable")}`, 1500);
+      return;
+    }
     await toggleGroupMember(player, other);
     return;
   }
@@ -1792,7 +1868,7 @@ async function handleMusicSelection(idx: number): Promise<void> {
       haReachability = "ok";
       updateHealthState();
       writeLog(`music: moved ${source.entityId} -> ${player.entityId}`);
-      await backToMusicPlayer();
+      await returnToPlayer();
       await showHeaderToast(t("music.moved"), 1500);
       refreshMusicHeaderLater(player.entityId, 1800);
     } catch (error) {
@@ -1865,7 +1941,13 @@ async function loadRoomsFromHomeAssistantAction(options?: { silent?: boolean }):
     updateHealthState();
     // The glasses still show the old list; selecting from it would hit the wrong device.
     if (state.glassesUiCreated) {
-      if (isMusicLevel() ? !getMusicPlayer() : !hasRooms(state) || !getSelectedRoom(state)) setMenuLevel("rooms");
+      const stillThere =
+        state.glassesMenuLevel === "music_players"
+          ? visibleMusicPlayers().length > 0
+          : isMusicLevel()
+            ? !!getMusicPlayer() && dom.includeMusicEl.checked
+            : hasRooms(state) && !!getSelectedRoom(state);
+      if (!stillThere) setMenuLevel("rooms");
       if (JSON.stringify(getMenuItems()) !== menuBefore) await renderGlassesMenuUi();
     }
     // The entity list changed, so the WebSocket subscription has to be renewed.
@@ -1917,6 +1999,7 @@ async function shutdownPage(): Promise<void> {
 
 async function shutdownPageFromGesture(): Promise<void> {
   stopStateSync();
+  stopMusicPoll();
   const b = await ensureBridge();
   const ok = await b.shutDownPageContainer(0);
   writeLog(`shutDownPageContainer: ${ok ? "ok" : "failed"}`);

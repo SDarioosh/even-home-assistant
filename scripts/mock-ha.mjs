@@ -19,10 +19,12 @@ const port = Number(process.argv[2] ?? process.env.MOCK_HA_PORT ?? 8123);
 //   MOCK_HA_LEGACY=1        reject subscribe_entities like HA before 2022.4
 //   MOCK_HA_SERVICE_STATUS=502  answer service calls with this status (502 = Nabu Casa can't reach HA)
 //   MOCK_HA_NO_MUSIC=1      no Music Assistant integration (its template answers [])
+//   MOCK_HA_MA_DELAY_MS=5000  delay Music Assistant actions (slow library over the remote link)
 const delayMs = Number(process.env.MOCK_HA_DELAY_MS ?? 0);
 const legacy = process.env.MOCK_HA_LEGACY === "1";
 const serviceStatus = Number(process.env.MOCK_HA_SERVICE_STATUS ?? 0);
 const noMusic = process.env.MOCK_HA_NO_MUSIC === "1";
+const maDelayMs = Number(process.env.MOCK_HA_MA_DELAY_MS ?? 0);
 
 const DIMMABLE = { supported_color_modes: ["brightness"] };
 const ONOFF = { supported_color_modes: ["onoff"] };
@@ -53,6 +55,14 @@ fixtures.push(
   ["media_player.ma_office", "Office speaker", "Office", "playing", { volume_level: 0.2, shuffle: false, supported_features: MA_FEATURES, mass_player_type: "player", media_title: "Morning Coffee", media_artist: "The Mock Trio" }],
   ["media_player.ma_bedroom", "Bedroom speaker", "Bedroom", "off", { volume_level: 0.1, shuffle: false, supported_features: MA_FEATURES, mass_player_type: "player" }]
 );
+// Edge: a speaker that can only play/pause and set volume, and one that is unavailable.
+if (process.env.MOCK_HA_FIXTURE === "edge") {
+  maPlayers.push("media_player.ma_garage", "media_player.ma_patio");
+  fixtures.push(
+    ["media_player.ma_garage", "Garage radio", "Garage", "idle", { volume_level: 0.5, supported_features: 1 | 4 | 16384, mass_player_type: "player" }],
+    ["media_player.ma_patio", "Patio speaker", null, "unavailable", { supported_features: MA_FEATURES, mass_player_type: "player" }]
+  );
+}
 for (const id of maPlayers) fixtures.find((f) => f[0] === id)[4].group_members = [id];
 const artist = (name) => ({ item_id: name, name, uri: `library://artist/${name.length}`, media_type: "artist" });
 const library = {
@@ -309,6 +319,7 @@ const server = createServer(async (req, res) => {
       }
     }
     if (svcMatch[1] === "music_assistant") {
+      if (maDelayMs) await new Promise((r) => setTimeout(r, maDelayMs));
       const wantsResponse = url.searchParams.has("return_response");
       if (svcMatch[2] === "get_library") {
         if (!wantsResponse) return send(res, 400, { message: "Service call requires responses but caller did not ask for responses" });
