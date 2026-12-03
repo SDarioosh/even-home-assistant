@@ -19,7 +19,12 @@ import {
 import {
   LIBRARY_VIEWS,
   callAction,
+  canGroup,
   fetchLibrary,
+  groupLeader,
+  groupMembers,
+  isGrouped,
+  joinRequest,
   loadMusicPlayers,
   musicItemLabel,
   nowPlayingLabel,
@@ -1389,6 +1394,13 @@ function getMusicPlayerActions(): MusicAction[] {
   ];
   for (const view of LIBRARY_VIEWS) actions.push({ id: `view:${view.id}`, label: musicViewLabel(view) });
   if (musicPlayers.length > 1) actions.push({ id: "move_here", label: t("music.moveHere") });
+  const attrs = musicPlayerState?.attributes ?? {};
+  if (musicPlayers.length > 1 && canGroup(attrs)) actions.push({ id: "group", label: t("music.group") });
+  // Shown only while grouped, so its row comes last and doesn't shift the rows above.
+  if (isGrouped(musicPlayerId, attrs)) {
+    const leads = groupLeader(musicPlayerId, attrs) === musicPlayerId;
+    actions.push({ id: "leave_group", label: t(leads ? "music.ungroup" : "music.leaveGroup") });
+  }
   return actions;
 }
 
@@ -1417,6 +1429,10 @@ function getMusicMenuItems(): string[] {
         const s = musicPlayerStates[p.entityId];
         return s ? `${p.name}: ${nowPlayingLabel(s.state, s.attributes)}` : p.name;
       });
+    case "music_group": {
+      const members = currentGroupMembers();
+      return groupCandidates().map((p) => `${members.includes(p.entityId) ? "[x]" : "[ ]"} ${p.name}`);
+    }
     default:
       return [];
   }
@@ -1432,7 +1448,12 @@ function getMusicHeaderText(): string {
     case "music_player": {
       const attrs = musicPlayerState?.attributes ?? {};
       const volume = volumePercent(attrs);
-      const extras = [volume === undefined ? "" : `${volume}%`, attrs.shuffle === true ? t("music.shuffleShort") : ""].filter(Boolean);
+      const grouped = groupMembers(attrs).filter((m) => m !== musicPlayerId).length;
+      const extras = [
+        grouped > 0 ? t("music.groupedShort", { count: grouped }) : "",
+        volume === undefined ? "" : `${volume}%`,
+        attrs.shuffle === true ? t("music.shuffleShort") : "",
+      ].filter(Boolean);
       const now = musicPlayerState ? nowPlayingLabel(musicPlayerState.state, attrs) : "";
       text = `${player?.name ?? "-"}${extras.length ? ` (${extras.join(", ")})` : ""}${now ? ` | ${now}` : ""}`;
       break;
@@ -1443,11 +1464,27 @@ function getMusicHeaderText(): string {
     case "music_transfer":
       text = `${t("music.moveHere")}: ${player?.name ?? "-"}`;
       break;
+    case "music_group":
+      text = t("music.groupHeader", { player: player?.name ?? "-" });
+      break;
     default:
       text = "";
   }
   // The header is one line about 56 Latin characters wide; past that it is clipped mid-letter.
   return truncateItem(text, 58);
+}
+
+// The speakers in the open speaker's group, read from the group leader (members can lag behind).
+function currentGroupMembers(): string[] {
+  const attrs = musicPlayerState?.attributes ?? {};
+  const leader = groupLeader(musicPlayerId, attrs);
+  const leaderAttrs = musicPlayerStates[leader]?.attributes ?? attrs;
+  const members = groupMembers(leaderAttrs);
+  return members.length > 0 ? members : groupMembers(attrs);
+}
+
+function groupCandidates(): MusicPlayer[] {
+  return musicPlayers.filter((p) => p.entityId !== musicPlayerId);
 }
 
 async function fetchMusicState(entityId: string): Promise<void> {
@@ -1528,6 +1565,7 @@ async function musicGoBack(): Promise<void> {
   switch (state.glassesMenuLevel) {
     case "music_library":
     case "music_transfer":
+    case "music_group":
       await backToMusicPlayer();
       return;
     case "music_player":
@@ -1605,9 +1643,24 @@ async function runMusicPlayerAction(action: MusicAction): Promise<void> {
     return;
   }
 
+  if (action.id === "group") {
+    await fetchMusicStatesBriefly(musicPlayers.map((p) => p.entityId));
+    setMenuLevel("music_group");
+    suppressCommandSelectionUntilTs = Date.now() + 400;
+    await renderGlassesMenuUi();
+    return;
+  }
+
   let service: string;
   let data: Record<string, unknown> = entity;
   switch (action.id) {
+    case "leave_group":
+      service = "unjoin";
+      // The leader leaving would leave its members playing on their own: ungroup them all instead.
+      if (groupLeader(player.entityId, attrs) === player.entityId) {
+        data = { entity_id: groupMembers(attrs).filter((m) => m !== player.entityId) };
+      }
+      break;
     case "play_pause":
       service = "media_play_pause";
       break;
@@ -1649,11 +1702,45 @@ async function runMusicPlayerAction(action: MusicAction): Promise<void> {
     let toast = action.label;
     if (service === "shuffle_set") toast = data.shuffle ? t("music.shuffleOn") : t("music.shuffleOff");
     if (service === "volume_set") toast = `${action.label}: ${Math.round(Number(data.volume_level) * 100)}%`;
+    if (service === "unjoin") {
+      // The Leave group row goes away, so redraw the list rather than only the header.
+      await fetchMusicStatesBriefly([player.entityId]);
+      await renderGlassesMenuUi();
+      await showHeaderToast(Array.isArray(data.entity_id) ? action.label : t("music.left", { player: player.name }), 1500);
+      return;
+    }
     await renderHeaderStatus();
     await showHeaderToast(toast, 900);
     refreshMusicHeaderLater(player.entityId, 1200);
   } catch (error) {
     await showMusicError(action.label, error);
+  }
+}
+
+// Adds a speaker to the open speaker's group, or takes it out if it is already in it.
+async function toggleGroupMember(player: MusicPlayer, other: MusicPlayer): Promise<void> {
+  const inGroup = currentGroupMembers().includes(other.entityId);
+  const attrs = musicPlayerState?.attributes ?? {};
+  const leader = groupLeader(player.entityId, attrs);
+  try {
+    if (inGroup) {
+      // Unticking the group's leader means this speaker leaves its group.
+      const leaving = other.entityId === leader && leader !== player.entityId ? player.entityId : other.entityId;
+      await callAction(musicConn(), "media_player", "unjoin", { entity_id: leaving });
+    } else {
+      await callAction(musicConn(), "media_player", "join", joinRequest(leader, [...currentGroupMembers(), player.entityId, other.entityId]));
+    }
+    haReachability = "ok";
+    updateHealthState();
+    writeLog(`music group: ${other.entityId} ${inGroup ? "left" : "joined"} ${leader}`);
+    // HA updates group_members once the speakers report back; read them again before redrawing.
+    await new Promise((resolve) => window.setTimeout(resolve, 600));
+    await fetchMusicStatesBriefly(musicPlayers.map((p) => p.entityId));
+    if (state.glassesMenuLevel !== "music_group") return;
+    await renderGlassesMenuUi();
+    await showHeaderToast(t(inGroup ? "music.left" : "music.joined", { player: other.name }), 1500);
+  } catch (error) {
+    await showMusicError(t("music.group"), error);
   }
 }
 
@@ -1689,6 +1776,12 @@ async function handleMusicSelection(idx: number): Promise<void> {
     } catch (error) {
       await showMusicError(item.name, error);
     }
+    return;
+  }
+  if (level === "music_group") {
+    const other = groupCandidates()[idx];
+    if (!other) return;
+    await toggleGroupMember(player, other);
     return;
   }
   if (level === "music_transfer") {

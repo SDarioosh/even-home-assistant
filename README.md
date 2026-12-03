@@ -42,6 +42,7 @@ If Home Assistant has the [Music Assistant integration](https://www.home-assista
 - **Player screen:** the header shows the speaker, volume, shuffle and the current track. Rows: Play/Pause, Next track, Previous track, Volume up/down (5% steps), Shuffle on/off, then the library.
 - **Library:** Favorites (playlists, albums, radio, artists and tracks you marked as favorite), Playlists, Albums, Artists, Radio and Recently played. Click an item to play it on the speaker; the app goes back to the player screen.
 - **Move music here:** lists the other speakers that are playing or paused; click one to move its queue to this speaker.
+- **Group speakers:** lists the other speakers with `[x]` for those playing together with this one; click to add or remove a speaker (Home Assistant's `media_player.join` / `unjoin`). The header shows `+n` while grouped. **Leave group** takes this speaker out; on the group's leader it reads **Ungroup all** and splits the whole group.
 
 The Music row needs the token's user to be an administrator, because the app finds the speakers with Home Assistant's template API (like the room import). Turn it off with *Load Music Assistant players* in the phone settings.
 

@@ -45,13 +45,15 @@ const fixtures = [
 ];
 
 // Music Assistant: two players and a small library (enough playlists to need paging).
-const MA_FEATURES = 1 | 4 | 8 | 16 | 32 | 16384 | 32768 | 262144;
+const MA_FEATURES = 1 | 4 | 8 | 16 | 32 | 16384 | 32768 | 262144 | 524288;
 const MA_ENTRY = "01MOCKMUSICASSISTANT";
-const maPlayers = ["media_player.ma_kitchen", "media_player.ma_office"];
+const maPlayers = ["media_player.ma_kitchen", "media_player.ma_office", "media_player.ma_bedroom"];
 fixtures.push(
   ["media_player.ma_kitchen", "Kitchen speaker", "Kitchen", "idle", { volume_level: 0.35, shuffle: false, supported_features: MA_FEATURES, mass_player_type: "player" }],
-  ["media_player.ma_office", "Office speaker", "Office", "playing", { volume_level: 0.2, shuffle: false, supported_features: MA_FEATURES, mass_player_type: "player", media_title: "Morning Coffee", media_artist: "The Mock Trio" }]
+  ["media_player.ma_office", "Office speaker", "Office", "playing", { volume_level: 0.2, shuffle: false, supported_features: MA_FEATURES, mass_player_type: "player", media_title: "Morning Coffee", media_artist: "The Mock Trio" }],
+  ["media_player.ma_bedroom", "Bedroom speaker", "Bedroom", "off", { volume_level: 0.1, shuffle: false, supported_features: MA_FEATURES, mass_player_type: "player" }]
 );
+for (const id of maPlayers) fixtures.find((f) => f[0] === id)[4].group_members = [id];
 const artist = (name) => ({ item_id: name, name, uri: `library://artist/${name.length}`, media_type: "artist" });
 const library = {
   playlist: Array.from({ length: 24 }, (_, i) => ({
@@ -210,6 +212,26 @@ function applyService(domain, service, data) {
       case "volume_down":
         setState(e, e.state, { volume_level: Math.max(0, Math.min(1, (e.attributes.volume_level ?? 0.5) + (service === "volume_up" ? 0.1 : -0.1))) });
         break;
+      case "join": {
+        // e is the leader; members follow what it plays.
+        const members = [...new Set([...(e.attributes.group_members ?? [id]), ...(data.group_members ?? [])])].filter((m) => entities.has(m));
+        const group = [id, ...members.filter((m) => m !== id)];
+        for (const m of group) {
+          const me = entities.get(m);
+          setState(me, m === id ? e.state : e.state, { group_members: group, ...(m === id ? {} : { media_title: e.attributes.media_title, media_artist: e.attributes.media_artist }) });
+        }
+        break;
+      }
+      case "unjoin": {
+        if (!e.attributes.group_members) break;
+        const group = (e.attributes.group_members ?? [id]).filter((m) => m !== id);
+        for (const m of group) {
+          const me = entities.get(m);
+          if (me) setState(me, me.state, { group_members: group.length > 1 ? group : [m] });
+        }
+        setState(e, "idle", { group_members: [id], media_title: undefined, media_artist: undefined });
+        break;
+      }
       case "shuffle_set":
         setState(e, e.state, { shuffle: data.shuffle === true });
         break;

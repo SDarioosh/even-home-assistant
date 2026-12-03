@@ -207,6 +207,36 @@ export async function fetchLibrary(conn: Conn, entry: string, view: LibraryView)
     .slice(0, LIBRARY_LIMIT);
 }
 
+// media_player GROUPING (MediaPlayerEntityFeature). Unknown features mean "assume it can".
+const MEDIA_GROUPING = 524288;
+
+export function canGroup(attributes: Record<string, unknown>): boolean {
+  const features = attributes.supported_features;
+  return typeof features !== "number" || (features & MEDIA_GROUPING) !== 0;
+}
+
+// The speakers playing together with this one, the group leader first. A speaker on its own
+// lists only itself (or nothing).
+export function groupMembers(attributes: Record<string, unknown>): string[] {
+  const members = attributes.group_members;
+  if (!Array.isArray(members)) return [];
+  return members.filter((m): m is string => typeof m === "string" && m.length > 0);
+}
+
+export function isGrouped(entityId: string, attributes: Record<string, unknown>): boolean {
+  return groupMembers(attributes).some((m) => m !== entityId);
+}
+
+// The speaker that leads this one's group: the first member, or itself when it is alone.
+export function groupLeader(entityId: string, attributes: Record<string, unknown>): string {
+  const members = groupMembers(attributes);
+  return isGrouped(entityId, attributes) ? members[0] : entityId;
+}
+
+export function joinRequest(leaderId: string, memberIds: string[]): Record<string, unknown> {
+  return { entity_id: leaderId, group_members: memberIds.filter((m) => m !== leaderId) };
+}
+
 export function transferRequest(fromEntityId: string, toEntityId: string): Record<string, unknown> {
   return { entity_id: toEntityId, source_player: fromEntityId, auto_play: true };
 }

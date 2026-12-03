@@ -172,6 +172,13 @@ const translations = {
     "music.playing": "Spiele {name}",
     "music.moved": "Musik verschoben",
     "music.noEntry": "Music Assistant nicht gefunden",
+    "music.group": "Lautsprecher gruppieren",
+    "music.leaveGroup": "Gruppe verlassen",
+    "music.ungroup": "Gruppe aufloesen",
+    "music.groupHeader": "Zusammen mit {player}",
+    "music.joined": "{player} spielt mit",
+    "music.left": "{player} spielt allein",
+    "music.groupedShort": "+{count}",
   },
   en: {
     "lang.code": "en",
@@ -342,6 +349,13 @@ const translations = {
     "music.playing": "Playing {name}",
     "music.moved": "Music moved",
     "music.noEntry": "Music Assistant not found",
+    "music.group": "Group speakers",
+    "music.leaveGroup": "Leave group",
+    "music.ungroup": "Ungroup all",
+    "music.groupHeader": "Play together with {player}",
+    "music.joined": "{player} joined",
+    "music.left": "{player} left",
+    "music.groupedShort": "+{count}",
   },
 } as const;
 
