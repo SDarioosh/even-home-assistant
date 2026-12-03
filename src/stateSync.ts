@@ -1,3 +1,5 @@
+import { normalizeEntityState } from "./entityState";
+
 type OnStateChanged = (entityId: string, normalizedState: string) => void;
 type OnFallbackPoll = () => void | Promise<void>;
 type OnLog = (message: string) => void;
@@ -67,9 +69,7 @@ export function createHaStateSync(options: HaStateSyncOptions) {
     if (!options.getEntityIds().has(entityId)) return;
     if (typeof rawState !== "string") return;
 
-    const lowered = rawState.toLowerCase();
-    const normalized = lowered === "on" ? "ON" : lowered === "off" ? "OFF" : rawState.toUpperCase();
-    options.onStateChanged(entityId, normalized);
+    options.onStateChanged(entityId, normalizeEntityState(entityId, rawState, data?.new_state?.attributes));
   }
 
   function connect(): void {

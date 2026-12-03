@@ -1,4 +1,4 @@
-import type { Room } from "../models";
+import { isEntityDomain, type Room } from "../models";
 import type { AppState } from "./appState";
 
 type PersistedAppState = {
@@ -18,7 +18,7 @@ function isPersistedRoomArray(value: unknown): value is Room[] {
       if (!lamp || typeof lamp !== "object") return false;
       const l = lamp as { id?: unknown; label?: unknown; pathPrefix?: unknown; domain?: unknown };
       const hasBaseFields = typeof l.id === "string" && typeof l.label === "string" && typeof l.pathPrefix === "string";
-      const hasValidDomain = l.domain === undefined || l.domain === "light" || l.domain === "scene";
+      const hasValidDomain = l.domain === undefined || isEntityDomain(l.domain);
       return hasBaseFields && hasValidDomain;
     });
   });

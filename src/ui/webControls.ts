@@ -1,4 +1,4 @@
-import type { LampCommand, Room } from "../models";
+import { DEVICE_DOMAINS, isEntityDomain, type EntityDomain, type LampCommand, type Room } from "../models";
 import { t } from "../i18n";
 
 export type WebDom = {
@@ -13,6 +13,7 @@ export type WebDom = {
   loadHaBtn: HTMLButtonElement;
   loadHaEmptyBtn: HTMLButtonElement;
   includeScenesEl: HTMLInputElement;
+  domainChecksEl: HTMLDivElement;
   baseUrlInput: HTMLInputElement;
   tokenInput: HTMLInputElement;
   roomSelectEl: HTMLSelectElement;
@@ -52,7 +53,14 @@ export function initWebUi(app: HTMLDivElement): WebDom {
           <input id="base-url" class="base-url" />
           <label class="field-label">${t("label.token")}</label>
           <input id="ha-token" class="base-url" type="password" />
+          <label class="field-label">${t("label.domains")}</label>
+          <div id="domain-checks" class="domain-checks">
+            ${DEVICE_DOMAINS.map(
+              (d) => `<label class="switch-line"><input type="checkbox" data-domain="${d}" /> ${t(`domain.${d}` as Parameters<typeof t>[0])}</label>`
+            ).join("")}
+          </div>
           <label class="switch-line"><input id="include-scenes" type="checkbox" /> ${t("label.includeScenes")}</label>
+          <p class="muted origin-hint">${t("label.appOrigin")} <code>${window.location.origin}</code></p>
           <div class="actions">
             <button id="btn-save-base">${t("button.testConnection")}</button>
             <button id="btn-discover" class="secondary">${t("button.discover")}</button>
@@ -100,6 +108,7 @@ export function initWebUi(app: HTMLDivElement): WebDom {
     loadHaBtn: mustQuery<HTMLButtonElement>("#btn-load-ha"),
     loadHaEmptyBtn: mustQuery<HTMLButtonElement>("#btn-load-ha-empty"),
     includeScenesEl: mustQuery<HTMLInputElement>("#include-scenes"),
+    domainChecksEl: mustQuery<HTMLDivElement>("#domain-checks"),
     baseUrlInput: mustQuery<HTMLInputElement>("#base-url"),
     tokenInput: mustQuery<HTMLInputElement>("#ha-token"),
     roomSelectEl: mustQuery<HTMLSelectElement>("#room-select"),
@@ -223,4 +232,21 @@ export function showWebToast(dom: WebDom, text: string, durationMs = 1800): void
       dom.webToastEl.classList.remove("hiding");
     }, 300);
   }, durationMs);
+}
+
+function domainInputs(dom: WebDom): HTMLInputElement[] {
+  return Array.from(dom.domainChecksEl.querySelectorAll<HTMLInputElement>("input[data-domain]"));
+}
+
+export function getSelectedDomains(dom: WebDom): EntityDomain[] {
+  return domainInputs(dom)
+    .filter((input) => input.checked)
+    .map((input) => input.dataset.domain)
+    .filter(isEntityDomain);
+}
+
+export function setSelectedDomains(dom: WebDom, domains: EntityDomain[]): void {
+  for (const input of domainInputs(dom)) {
+    input.checked = domains.includes(input.dataset.domain as EntityDomain);
+  }
 }

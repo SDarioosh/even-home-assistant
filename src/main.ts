@@ -3,12 +3,23 @@ import {
   buildHaRequest,
   buildHaRequestForEntityIds,
   discoverHomeAssistant,
+  fetchEntityState,
   fetchLampState,
   haApiUrl,
   loadRoomsFromHomeAssistant as loadRoomsFromHomeAssistantApi,
 } from "./haApi";
 import { getGlassesMenuItems as buildMenuItems, resolveMenuIndex as resolveMenuIndexFromEvent } from "./menu";
-import { ENTITY_COMMANDS, ROOM_COMMANDS, type Lamp, type LampCommand, type Room } from "./models";
+import {
+  ACTION_DOMAINS,
+  DEFAULT_DEVICE_DOMAINS,
+  ENTITY_COMMANDS,
+  ROOM_COMMANDS,
+  isEntityDomain,
+  type EntityDomain,
+  type Lamp,
+  type LampCommand,
+  type Room,
+} from "./models";
 import {
   APP_STATE_STORAGE_KEY,
   BASE_URL_STORAGE_KEY,
@@ -18,6 +29,7 @@ import {
   DEFAULT_HA_TOKEN,
   HA_TOKEN_SESSION_STORAGE_KEY,
   HA_TOKEN_STORAGE_KEY,
+  DOMAINS_STORAGE_KEY,
   INCLUDE_SCENES_STORAGE_KEY,
   saveConfigToBrowserStorage,
 } from "./config";
@@ -42,12 +54,14 @@ import {
   setGlassesToastText,
 } from "./ui/glasses";
 import {
+  getSelectedDomains,
   initWebUi,
   renderCommandButtons,
   renderLampSelect,
   renderRoomSelect,
   setBusy as setBusyUi,
   setHealthState as setHealthStateUi,
+  setSelectedDomains,
   setSetupStateVisible,
   setStatus as setStatusUi,
   showWebToast as showWebToastUi,
@@ -80,6 +94,7 @@ let suppressListEventUntilTs = 0;
 let lastKnownListIndex = 0;
 let lastListIndexChangeTs = 0;
 let lastUndefinedClickDispatchTs = 0;
+let pendingConfirm: { key: string; untilTs: number } | null = null;
 
 dom.baseUrlInput.value = BOOTSTRAP_BASE_URL || localStorage.getItem(BASE_URL_STORAGE_KEY) || DEFAULT_BASE_URL;
 dom.tokenInput.value =
@@ -87,8 +102,19 @@ dom.tokenInput.value =
   sessionStorage.getItem(HA_TOKEN_SESSION_STORAGE_KEY) ||
   localStorage.getItem(HA_TOKEN_STORAGE_KEY) ||
   DEFAULT_HA_TOKEN;
-dom.baseUrlInput.placeholder = "e.g. http://homeassistant.local:8123";
-dom.includeScenesEl.checked = localStorage.getItem(INCLUDE_SCENES_STORAGE_KEY) === "1";
+dom.baseUrlInput.placeholder = "e.g. https://abc123.ui.nabu.casa";
+dom.includeScenesEl.checked = localStorage.getItem(INCLUDE_SCENES_STORAGE_KEY) !== "0";
+setSelectedDomains(dom, loadSelectedDomains());
+
+function loadSelectedDomains(): EntityDomain[] {
+  try {
+    const parsed: unknown = JSON.parse(localStorage.getItem(DOMAINS_STORAGE_KEY) ?? "null");
+    if (Array.isArray(parsed)) return parsed.filter(isEntityDomain);
+  } catch {
+    // fall through to defaults
+  }
+  return DEFAULT_DEVICE_DOMAINS;
+}
 if (BOOTSTRAP_BASE_URL || BOOTSTRAP_HA_TOKEN) {
   saveConfigToBrowserStorage(dom.baseUrlInput.value, dom.tokenInput.value);
 }
@@ -248,7 +274,7 @@ function syncSelectors(): void {
   updateHealthState();
 }
 
-function getLampDomain(lamp: Lamp): "light" | "scene" {
+function getLampDomain(lamp: Lamp): EntityDomain {
   return lamp.domain ?? "light";
 }
 
@@ -277,9 +303,13 @@ function hasLightRooms(): boolean {
   return state.rooms.some((room) => room.lamps.some((lamp) => getLampDomain(lamp) === "light"));
 }
 
+function isActionDomain(domain: EntityDomain): boolean {
+  return ACTION_DOMAINS.includes(domain);
+}
+
 function isSceneRoom(room: Room | undefined): boolean {
   if (!room || room.lamps.length === 0) return false;
-  return room.lamps.every((lamp) => getLampDomain(lamp) === "scene");
+  return room.lamps.every((lamp) => isActionDomain(getLampDomain(lamp)));
 }
 
 function isLampUnavailable(lamp: Lamp): boolean {
@@ -322,7 +352,7 @@ function getHeaderText(): string {
   if (state.glassesMenuLevel === "rooms") return t("header.rooms.available", { count: state.rooms.length });
   if (state.glassesMenuLevel === "lamps") return t("header.lamps.forRoom", { room: getSelectedRoom(state)?.label ?? "-" });
   const selectedLamp = getSelectedLamp(state);
-  if (selectedLamp && getLampDomain(selectedLamp) === "scene") return t("header.commands.forScene", { lamp: selectedLamp.label });
+  if (selectedLamp && isActionDomain(getLampDomain(selectedLamp))) return t("header.commands.forScene", { lamp: selectedLamp.label });
   return t("header.commands.forLamp", {
     state: getSelectedLampStateLabel(state),
     lamp: selectedLamp?.label ?? "-",
@@ -371,17 +401,11 @@ async function showHeaderToast(text: string, durationMs = 800): Promise<void> {
 }
 
 function applyOptimisticLampState(lamp: Lamp, cmd: LampCommand): void {
-  if (cmd.service === "turn_on") {
-    state.lampStateCache[lamp.pathPrefix] = "ON";
-    state.pendingExpectedState[lamp.pathPrefix] = { expected: "ON", untilTs: Date.now() + 2500 };
-    saveAppState();
-    return;
-  }
-  if (cmd.service === "turn_off") {
-    state.lampStateCache[lamp.pathPrefix] = "OFF";
-    state.pendingExpectedState[lamp.pathPrefix] = { expected: "OFF", untilTs: Date.now() + 2500 };
-    saveAppState();
-  }
+  const expected = cmd.optimisticState;
+  if (!expected) return;
+  state.lampStateCache[lamp.pathPrefix] = expected;
+  state.pendingExpectedState[lamp.pathPrefix] = { expected, untilTs: Date.now() + 2500 };
+  saveAppState();
 }
 
 function applyLampStateSample(entityId: string, normalizedState: string): boolean {
@@ -693,7 +717,8 @@ async function ensureBridgeSilent(): Promise<void> {
 async function autoStartupFlow(): Promise<void> {
   await ensureBridgeSilent();
 
-  if (!hasBaseUrl()) {
+  // Only auto-discover in dev: a packaged app can reach only its whitelisted (remote) URL anyway.
+  if (!hasBaseUrl() && useHaProxy) {
     const url = await discoverHomeAssistant(useHaProxy);
     if (url) {
       dom.baseUrlInput.value = url;
@@ -717,11 +742,9 @@ function getRoomLampSummary(room: Room): string {
   if (lightLamps.length > 0) {
     const total = lightLamps.length;
     const on = lightLamps.reduce((count, lamp) => count + (getLampStateLabel(state, lamp) === "ON" ? 1 : 0), 0);
-    return `${on}/${total}`;
+    return `${on}/${total} on`;
   }
-  const sceneCount = room.lamps.filter((lamp) => getLampDomain(lamp) === "scene").length;
-  if (sceneCount === 0) return "";
-  return String(sceneCount);
+  return String(room.lamps.length);
 }
 
 function getMenuItems(): string[] {
@@ -732,7 +755,7 @@ function getMenuItems(): string[] {
     state.rooms,
     state.glassesMenuLevel,
     selectedRoom,
-    (lamp) => (getLampDomain(lamp) === "scene" ? "" : getLampStateLabel(state, lamp)),
+    (lamp) => (isActionDomain(getLampDomain(lamp)) ? "" : getLampStateLabel(state, lamp)),
     getEntityCommands(selectedLamp).map((x) => x.label),
     getRoomCommands(selectedRoom).map((x) => x.label),
     t("menu.refreshHa"),
@@ -797,7 +820,19 @@ async function executeSelectedCommand(cmd: LampCommand, source: "web" | "glasses
     return;
   }
 
-  const request = buildHaRequest(getBaseUrl(), useHaProxy, lamp, cmd);
+  let extra: Record<string, unknown> | undefined;
+  if (cmd.temperatureStep !== undefined) {
+    // HA has no relative temperature service, so read the current target first.
+    const current = await fetchEntityState(getBaseUrl(), token, useHaProxy, lamp.pathPrefix);
+    const target = current?.attributes.temperature;
+    if (typeof target !== "number") {
+      await notifyUser(t("status.noTargetTemp"), `${lamp.label}: ${t("status.noTargetTemp")}`, t("status.noTargetTemp"), 1600);
+      return;
+    }
+    extra = { temperature: target + cmd.temperatureStep };
+  }
+
+  const request = buildHaRequest(getBaseUrl(), useHaProxy, lamp, cmd, extra);
   const title = `${room.label} / ${lamp.label} / ${cmd.label}`;
   writeLog(`trigger[${source}] ${title} -> ${request.url}`);
   setStatus(t("status.sending", { title }));
@@ -896,7 +931,7 @@ async function executeRoomCommand(cmd: LampCommand, source: "web" | "glasses"): 
       const request = buildHaRequestForEntityIds(
         getBaseUrl(),
         useHaProxy,
-        domain as "light" | "scene",
+        domain as EntityDomain,
         lamps.map((x) => x.pathPrefix),
         cmd
       );
@@ -1070,6 +1105,12 @@ async function handleGlassesSelection(rawIndex: number, itemName: string): Promi
     state.selectedLampId = lamp.id;
     syncSelectors();
     saveAppState();
+    // Scenes and scripts have a single action, so run it straight from the list.
+    if (isActionDomain(getLampDomain(lamp))) {
+      const [action] = getEntityCommands(lamp);
+      if (action) await executeSelectedCommand(action, "glasses");
+      return;
+    }
     state.glassesMenuLevel = "commands";
     suppressCommandSelectionUntilTs = Date.now() + 400;
     startStateSync();
@@ -1084,6 +1125,15 @@ async function handleGlassesSelection(rawIndex: number, itemName: string): Promi
   }
   const cmd = getEntityCommands(getSelectedLamp(state))[idx];
   if (!cmd) return;
+  if (cmd.confirm) {
+    const key = `${state.selectedLampId}:${cmd.id}`;
+    if (pendingConfirm?.key !== key || Date.now() > pendingConfirm.untilTs) {
+      pendingConfirm = { key, untilTs: Date.now() + 4000 };
+      await showHeaderToast(t("toast.clickToConfirm", { action: cmd.label.toLowerCase() }), 4000);
+      return;
+    }
+    pendingConfirm = null;
+  }
   await executeSelectedCommand(cmd, "glasses");
 }
 
@@ -1091,7 +1141,7 @@ function applyRooms(nextRooms: Room[], preferredSelection?: { roomId: string; la
   const supportedRooms = nextRooms
     .map((room) => ({
       ...room,
-      lamps: room.lamps.filter((lamp) => getLampDomain(lamp) === "light" || getLampDomain(lamp) === "scene"),
+      lamps: room.lamps.filter((lamp) => isEntityDomain(getLampDomain(lamp))),
     }))
     .filter((room) => room.lamps.length > 0);
   setRoomsState(state, supportedRooms);
@@ -1137,9 +1187,12 @@ async function loadRoomsFromHomeAssistantAction(): Promise<void> {
 
   try {
     localStorage.setItem(INCLUDE_SCENES_STORAGE_KEY, dom.includeScenesEl.checked ? "1" : "0");
+    localStorage.setItem(DOMAINS_STORAGE_KEY, JSON.stringify(getSelectedDomains(dom)));
     const importedRooms = await loadRoomsFromHomeAssistantApi(getBaseUrl(), token, useHaProxy, {
+      domains: getSelectedDomains(dom),
       includeScenes: dom.includeScenesEl.checked,
       scenesGroupLabel: t("menu.scenesGroup"),
+      scriptsGroupLabel: t("menu.scriptsGroup"),
       noAreaLabel: t("menu.noArea"),
     });
     applyRooms(importedRooms, { roomId: state.selectedRoomId, lampId: state.selectedLampId });

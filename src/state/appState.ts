@@ -7,7 +7,7 @@ export type AppState = {
   selectedLampId: string;
   glassesUiCreated: boolean;
   lampStateCache: Record<string, string>;
-  pendingExpectedState: Record<string, { expected: "ON" | "OFF"; untilTs: number }>;
+  pendingExpectedState: Record<string, { expected: string; untilTs: number }>;
 };
 
 export function createInitialState(): AppState {

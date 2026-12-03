@@ -1,7 +1,7 @@
 {
-  "name": "even-hub",
-  "version": "1.0.0",
-  "description": "Control your smart home in your G2",
+  "name": "even-home-assistant",
+  "version": "0.2.0",
+  "description": "Control your Home Assistant smart home from Even Realities G2 glasses",
   "private": true,
   "scripts": {
     "dev": "vite --host 0.0.0.0 --port 3000",
@@ -9,22 +9,25 @@
     "preview": "vite preview --host 0.0.0.0 --port 3000",
     "typecheck": "tsc --noEmit",
     "qr": "evenhub qr --port 3000",
-    "sim": "evenhub-simulator http://127.0.0.1:3000",
+    "sim": "evenhub-simulator http://127.0.0.1:3000 --automation-port 9898",
     "init:app": "evenhub init --output app.json",
-    "pack": "npm run build && evenhub pack app.json dist --output app.ehpk"
+    "pack": "node scripts/pack.mjs",
+    "sim:drive": "node scripts/sim-drive.mjs",
+    "mock-ha": "node scripts/mock-ha.mjs"
   },
   "keywords": [],
   "author": "ithurtswhenip4473",
   "license": "ISC",
   "type": "module",
   "dependencies": {
-    "@evenrealities/even_hub_sdk": "^0.0.7"
+    "@evenrealities/even_hub_sdk": "^0.0.16"
   },
   "devDependencies": {
-    "@evenrealities/evenhub-cli": "^0.1.5",
-    "@evenrealities/evenhub-simulator": "^0.1.2",
+    "@evenrealities/evenhub-cli": "^0.2.0",
+    "@evenrealities/evenhub-simulator": "^0.9.5",
     "@types/node": "^25.2.3",
     "typescript": "^5.9.3",
-    "vite": "^7.3.1"
+    "vite": "^7.3.1",
+    "ws": "^8.23.1"
   }
 }
