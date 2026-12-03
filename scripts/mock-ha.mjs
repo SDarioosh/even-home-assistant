@@ -18,9 +18,11 @@ const port = Number(process.argv[2] ?? process.env.MOCK_HA_PORT ?? 8123);
 //   MOCK_HA_DELAY_MS=5000   delay every /api/states response (slow remote link)
 //   MOCK_HA_LEGACY=1        reject subscribe_entities like HA before 2022.4
 //   MOCK_HA_SERVICE_STATUS=502  answer service calls with this status (502 = Nabu Casa can't reach HA)
+//   MOCK_HA_NO_MUSIC=1      no Music Assistant integration (its template answers [])
 const delayMs = Number(process.env.MOCK_HA_DELAY_MS ?? 0);
 const legacy = process.env.MOCK_HA_LEGACY === "1";
 const serviceStatus = Number(process.env.MOCK_HA_SERVICE_STATUS ?? 0);
+const noMusic = process.env.MOCK_HA_NO_MUSIC === "1";
 
 const DIMMABLE = { supported_color_modes: ["brightness"] };
 const ONOFF = { supported_color_modes: ["onoff"] };
@@ -41,6 +43,39 @@ const fixtures = [
   ["scene.good_morning", "Good morning", null, "scening", {}],
   ["script.goodnight", "Goodnight", null, "off", {}],
 ];
+
+// Music Assistant: two players and a small library (enough playlists to need paging).
+const MA_FEATURES = 1 | 4 | 8 | 16 | 32 | 16384 | 32768 | 262144;
+const MA_ENTRY = "01MOCKMUSICASSISTANT";
+const maPlayers = ["media_player.ma_kitchen", "media_player.ma_office"];
+fixtures.push(
+  ["media_player.ma_kitchen", "Kitchen speaker", "Kitchen", "idle", { volume_level: 0.35, shuffle: false, supported_features: MA_FEATURES, mass_player_type: "player" }],
+  ["media_player.ma_office", "Office speaker", "Office", "playing", { volume_level: 0.2, shuffle: false, supported_features: MA_FEATURES, mass_player_type: "player", media_title: "Morning Coffee", media_artist: "The Mock Trio" }]
+);
+const artist = (name) => ({ item_id: name, name, uri: `library://artist/${name.length}`, media_type: "artist" });
+const library = {
+  playlist: Array.from({ length: 24 }, (_, i) => ({
+    uri: `library://playlist/${i + 1}`, media_type: "playlist", name: `Playlist ${String(i + 1).padStart(2, "0")}`, owner: "Mock", favorite: i < 2,
+  })),
+  album: [
+    { uri: "library://album/1", media_type: "album", name: "Blue Hours", artists: [artist("The Mock Trio")], favorite: true },
+    { uri: "library://album/2", media_type: "album", name: "Kaffeehaus", version: "Remastered", artists: [artist("Ünter den Linden")] },
+    { uri: "library://album/3", media_type: "album", name: "夜の音楽", artists: [artist("東京サウンド")] },
+  ],
+  artist: [artist("The Mock Trio"), artist("Ünter den Linden"), artist("東京サウンド")],
+  radio: [
+    { uri: "library://radio/1", media_type: "radio", name: "Mock FM", favorite: true },
+    { uri: "library://radio/2", media_type: "radio", name: "Jazz Radio Mock" },
+  ],
+  track: [
+    { uri: "library://track/1", media_type: "track", name: "Morning Coffee", artists: [artist("The Mock Trio")], album: { name: "Blue Hours" }, favorite: true },
+    { uri: "library://track/2", media_type: "track", name: "A very long track title that will not fit on the glasses display at all", artists: [artist("The Mock Trio"), artist("Ünter den Linden")] },
+    { uri: "library://track/3", media_type: "track", name: "Rainy Window", artists: [artist("東京サウンド")] },
+  ],
+  podcast: [],
+  audiobook: [],
+};
+const trackNames = library.track.map((x) => x.name);
 
 // MOCK_HA_FIXTURE=edge adds data that stresses the glasses UI: a room with more than 20
 // devices, very long and non-Latin names, duplicate names, a heat/cool thermostat,
@@ -159,7 +194,24 @@ function applyService(domain, service, data) {
         setState(e, String(data.hvac_mode));
         break;
       case "media_play_pause":
-        setState(e, e.state === "playing" ? "paused" : "playing");
+        setState(e, e.state === "playing" ? "paused" : "playing", e.attributes.media_title ? {} : { media_title: trackNames[0], media_artist: "The Mock Trio" });
+        break;
+      case "media_next_track":
+      case "media_previous_track": {
+        const at = Math.max(0, trackNames.indexOf(e.attributes.media_title));
+        const next = (at + (service === "media_next_track" ? 1 : trackNames.length - 1)) % trackNames.length;
+        setState(e, "playing", { media_title: trackNames[next] });
+        break;
+      }
+      case "volume_set":
+        setState(e, e.state, { volume_level: Number(data.volume_level) });
+        break;
+      case "volume_up":
+      case "volume_down":
+        setState(e, e.state, { volume_level: Math.max(0, Math.min(1, (e.attributes.volume_level ?? 0.5) + (service === "volume_up" ? 0.1 : -0.1))) });
+        break;
+      case "shuffle_set":
+        setState(e, e.state, { shuffle: data.shuffle === true });
         break;
       default:
         break;
@@ -182,6 +234,16 @@ const server = createServer(async (req, res) => {
   if (url.pathname === "/api/" && req.method === "GET") return send(res, 200, { message: "API running." });
 
   if (url.pathname === "/api/template" && req.method === "POST") {
+    const body = await readBody(req);
+    if (String(body.template ?? "").includes("integration_entities('music_assistant')")) {
+      const players = noMusic
+        ? []
+        : maPlayers.map((id) => entities.get(id)).map((e) => ({ entity_id: e.id, name: e.name, area: e.area ?? "", entry: MA_ENTRY }));
+      cors(res);
+      res.writeHead(200, { "Content-Type": "text/plain" });
+      res.end(JSON.stringify(players));
+      return;
+    }
     const list = Array.from(entities.values()).map((e) => ({
       entity_id: e.id,
       name: e.name,
@@ -222,6 +284,35 @@ const server = createServer(async (req, res) => {
       const max = e?.attributes.max_temp;
       if (typeof max === "number" && Number(body.temperature) > max) {
         return send(res, 400, { message: `Provided temperature ${body.temperature} is not valid. Accepted range is 7 to ${max}` });
+      }
+    }
+    if (svcMatch[1] === "music_assistant") {
+      const wantsResponse = url.searchParams.has("return_response");
+      if (svcMatch[2] === "get_library") {
+        if (!wantsResponse) return send(res, 400, { message: "Service call requires responses but caller did not ask for responses" });
+        if (body.config_entry_id !== MA_ENTRY) return send(res, 400, { message: "Config entry not found" });
+        let items = library[body.media_type] ?? [];
+        if (body.favorite === true) items = items.filter((x) => x.favorite);
+        if (body.order_by === "last_played_desc") items = [...items].reverse();
+        const offset = Number(body.offset ?? 0);
+        const limit = Number(body.limit ?? 25);
+        items = items.slice(offset, offset + limit);
+        return send(res, 200, { changed_states: [], service_response: { items, limit, offset, order_by: body.order_by, media_type: body.media_type } });
+      }
+      if (svcMatch[2] === "play_media") {
+        const e = entities.get(body.entity_id);
+        if (!e) return send(res, 400, { message: "Entity not found" });
+        const item = Object.values(library).flat().find((x) => x.uri === body.media_id);
+        setState(e, "playing", { media_title: item?.media_type === "track" ? item.name : trackNames[0], media_artist: "The Mock Trio", media_album_name: item?.name ?? "" });
+        return send(res, 200, []);
+      }
+      if (svcMatch[2] === "transfer_queue") {
+        const from = entities.get(body.source_player);
+        const to = entities.get(body.entity_id);
+        if (!from || !to) return send(res, 400, { message: "Player not found" });
+        setState(to, "playing", { media_title: from.attributes.media_title, media_artist: from.attributes.media_artist });
+        setState(from, "idle", { media_title: undefined, media_artist: undefined });
+        return send(res, 200, []);
       }
     }
     applyService(svcMatch[1], svcMatch[2], body);
