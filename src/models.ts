@@ -96,7 +96,8 @@ export type MenuLevel =
   | "music_players"
   | "music_player"
   | "music_library"
-  | "music_transfer";
+  | "music_transfer"
+  | "music_group";
 
 export const ENTITY_COMMANDS: LampCommand[] = [
   { id: "on", label: "Turn on", service: "turn_on", optimisticState: "ON", domains: ON_OFF_DOMAINS },
