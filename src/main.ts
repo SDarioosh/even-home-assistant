@@ -10,7 +10,28 @@ import {
   haApiUrl,
   loadRoomsFromHomeAssistant as loadRoomsFromHomeAssistantApi,
 } from "./haApi";
-import { getGlassesMenuItems as buildMenuItems, pageMenuItems, resolveMenuIndex as resolveMenuIndexFromEvent } from "./menu";
+import {
+  getGlassesMenuItems as buildMenuItems,
+  pageMenuItems,
+  resolveMenuIndex as resolveMenuIndexFromEvent,
+  truncateItem,
+} from "./menu";
+import {
+  LIBRARY_VIEWS,
+  callAction,
+  fetchLibrary,
+  loadMusicPlayers,
+  musicItemLabel,
+  nowPlayingLabel,
+  parseMusicPlayers,
+  playRequest,
+  transferRequest,
+  volumePercent,
+  volumeStepData,
+  type LibraryView,
+  type MusicItem,
+  type MusicPlayer,
+} from "./music";
 import {
   ACTION_DOMAINS,
   DEFAULT_DEVICE_DOMAINS,
@@ -35,6 +56,8 @@ import {
   HA_TOKEN_STORAGE_KEY,
   DOMAINS_STORAGE_KEY,
   INCLUDE_SCENES_STORAGE_KEY,
+  INCLUDE_MUSIC_STORAGE_KEY,
+  MUSIC_PLAYERS_STORAGE_KEY,
   saveConfigToBrowserStorage,
 } from "./config";
 import { describeHttpError, mapHaErrorToUserMessage, toErrorText } from "./errors";
@@ -101,10 +124,21 @@ let lastUndefinedClickDispatchTs = 0;
 let pendingConfirm: { key: string; untilTs: number } | null = null;
 let menuPage = 0;
 
+// Music Assistant: its players (kept between runs), the one open on the glasses, and what it shows.
+let musicPlayers: MusicPlayer[] = loadSavedMusicPlayers();
+let musicPlayerId = "";
+let musicPlayerState: { state: string; attributes: Record<string, unknown> } | null = null;
+let musicPlayerStates: Record<string, { state: string; attributes: Record<string, unknown> }> = {};
+let musicView: LibraryView | null = null;
+let musicItems: MusicItem[] = [];
+let musicTransferSources: MusicPlayer[] = [];
+let musicPollTimer: number | null = null;
+
 function setMenuLevel(level: MenuLevel): void {
   if (state.glassesMenuLevel !== level) menuPage = 0;
   state.glassesMenuLevel = level;
   pendingConfirm = null;
+  if (level !== "music_player") stopMusicPoll();
 }
 
 function getVisibleMenu() {
@@ -128,6 +162,7 @@ dom.tokenInput.value =
   DEFAULT_HA_TOKEN;
 dom.baseUrlInput.placeholder = "e.g. https://abc123.ui.nabu.casa";
 dom.includeScenesEl.checked = localStorage.getItem(INCLUDE_SCENES_STORAGE_KEY) !== "0";
+dom.includeMusicEl.checked = localStorage.getItem(INCLUDE_MUSIC_STORAGE_KEY) !== "0";
 setSelectedDomains(dom, loadSelectedDomains());
 
 function loadSelectedDomains(): EntityDomain[] {
@@ -177,9 +212,12 @@ function persistConfigDraft(): void {
 function persistLoadOptions(): void {
   const includeScenes = dom.includeScenesEl.checked ? "1" : "0";
   const domains = JSON.stringify(getSelectedDomains(dom));
+  const includeMusic = dom.includeMusicEl.checked ? "1" : "0";
   localStorage.setItem(INCLUDE_SCENES_STORAGE_KEY, includeScenes);
+  localStorage.setItem(INCLUDE_MUSIC_STORAGE_KEY, includeMusic);
   localStorage.setItem(DOMAINS_STORAGE_KEY, domains);
   void mirrorToBridgeStorage(INCLUDE_SCENES_STORAGE_KEY, includeScenes);
+  void mirrorToBridgeStorage(INCLUDE_MUSIC_STORAGE_KEY, includeMusic);
   void mirrorToBridgeStorage(DOMAINS_STORAGE_KEY, domains);
 }
 
@@ -198,13 +236,25 @@ async function hydrateStorageFromBridge(): Promise<void> {
   // One-time hydration avoids late async reads overriding values while user is already editing fields.
   bridgeStorageHydrated = true;
   try {
-    const [storedBaseUrl, storedToken, storedAppState, storedScenes, storedDomains] = await Promise.all([
-      bridge.getLocalStorage(BASE_URL_STORAGE_KEY),
-      bridge.getLocalStorage(HA_TOKEN_STORAGE_KEY),
-      bridge.getLocalStorage(APP_STATE_STORAGE_KEY),
-      bridge.getLocalStorage(INCLUDE_SCENES_STORAGE_KEY),
-      bridge.getLocalStorage(DOMAINS_STORAGE_KEY),
-    ]);
+    const [storedBaseUrl, storedToken, storedAppState, storedScenes, storedDomains, storedMusic, storedPlayers] =
+      await Promise.all([
+        bridge.getLocalStorage(BASE_URL_STORAGE_KEY),
+        bridge.getLocalStorage(HA_TOKEN_STORAGE_KEY),
+        bridge.getLocalStorage(APP_STATE_STORAGE_KEY),
+        bridge.getLocalStorage(INCLUDE_SCENES_STORAGE_KEY),
+        bridge.getLocalStorage(DOMAINS_STORAGE_KEY),
+        bridge.getLocalStorage(INCLUDE_MUSIC_STORAGE_KEY),
+        bridge.getLocalStorage(MUSIC_PLAYERS_STORAGE_KEY),
+      ]);
+
+    if (typeof storedMusic === "string" && storedMusic) {
+      dom.includeMusicEl.checked = storedMusic !== "0";
+      localStorage.setItem(INCLUDE_MUSIC_STORAGE_KEY, storedMusic);
+    }
+    if (typeof storedPlayers === "string" && storedPlayers && musicPlayers.length === 0) {
+      localStorage.setItem(MUSIC_PLAYERS_STORAGE_KEY, storedPlayers);
+      musicPlayers = loadSavedMusicPlayers();
+    }
 
     if (typeof storedScenes === "string" && storedScenes) {
       dom.includeScenesEl.checked = storedScenes !== "0";
@@ -409,6 +459,7 @@ function pruneLampCaches(): void {
 }
 
 function getHeaderText(): string {
+  if (isMusicLevel()) return getMusicHeaderText();
   if (!hasRooms(state)) return emptyHeaderStatus;
   if (state.glassesMenuLevel === "rooms") return t("header.rooms.available", { count: state.rooms.length });
   if (state.glassesMenuLevel === "lamps") return t("header.lamps.forRoom", { room: getSelectedRoom(state)?.label ?? "-" });
@@ -805,12 +856,12 @@ async function autoStartupFlow(): Promise<void> {
     }
   }
 
-  const restoredFromStorage = hasRooms(state);
+  const restoredFromStorage = hasRooms(state) || visibleMusicPlayers().length > 0;
   if (!restoredFromStorage && hasBaseUrl() && hasToken()) {
     await loadRoomsFromHomeAssistantAction();
   }
 
-  if (hasRooms(state) && bridgeReachability === "ok") {
+  if ((hasRooms(state) || visibleMusicPlayers().length > 0) && bridgeReachability === "ok") {
     await deployLampUi();
   }
 
@@ -830,10 +881,22 @@ function getRoomLampSummary(room: Room): string {
   return String(room.lamps.length);
 }
 
+// The rows after the rooms on the first screen, in order; "Reload HA data" always comes last.
+function getRootTail(): ("music" | "all_off" | "refresh")[] {
+  const tail: ("music" | "all_off" | "refresh")[] = [];
+  if (visibleMusicPlayers().length > 0) tail.push("music");
+  if (hasLightRooms()) tail.push("all_off");
+  tail.push("refresh");
+  return tail;
+}
+
 function getMenuItems(): string[] {
+  if (isMusicLevel()) return getMusicMenuItems();
   const selectedLamp = getSelectedLamp(state);
   const selectedRoom = getSelectedRoom(state);
-  const globalActions = hasLightRooms() ? [t("menu.allOff")] : [];
+  const globalActions = getRootTail()
+    .filter((x) => x !== "refresh")
+    .map((x) => (x === "music" ? `${t("menu.music")} (${visibleMusicPlayers().length})` : t("menu.allOff")));
   return buildMenuItems(
     state.rooms,
     state.glassesMenuLevel,
@@ -1123,6 +1186,10 @@ async function executeGlobalAllOff(): Promise<void> {
 }
 
 async function goBackOneLevel(): Promise<void> {
+  if (isMusicLevel()) {
+    await musicGoBack();
+    return;
+  }
   if (!hasRooms(state)) return;
   if (state.glassesMenuLevel === "commands") {
     const room = getSelectedRoom(state);
@@ -1172,20 +1239,29 @@ async function handleGlassesSelection(rawIndex: number, itemName: string): Promi
   }
   const idx = slot;
 
+  if (isMusicLevel()) {
+    await handleMusicSelection(idx);
+    return;
+  }
+
   if (state.glassesMenuLevel === "rooms") {
-    // The last root item is always the manual HA refresh action.
-    if (idx === menuItems.length - 1) {
+    const tail = getRootTail();
+    const tailAction = idx >= menuItems.length - tail.length ? tail[idx - (menuItems.length - tail.length)] : undefined;
+    if (tailAction === "refresh") {
       writeLog(t("log.refreshFromMenu"));
       await loadRoomsFromHomeAssistantAction();
       setMenuLevel("rooms");
       await renderGlassesMenuUi();
       return;
     }
-    // Second-to-last item is "Alles aus" when light rooms are present.
-    if (hasLightRooms() && idx === menuItems.length - 2) {
+    if (tailAction === "all_off") {
       // Switching off every light in the house is one stray click away, so ask twice.
       if (await needsSecondClick("all_off", t("menu.allOff"))) return;
       await executeGlobalAllOff();
+      return;
+    }
+    if (tailAction === "music") {
+      await openMusic();
       return;
     }
     const room = state.rooms[idx];
@@ -1247,6 +1323,391 @@ async function handleGlassesSelection(rawIndex: number, itemName: string): Promi
   await executeSelectedCommand(cmd, "glasses");
 }
 
+// ---- Music Assistant ----
+
+function loadSavedMusicPlayers(): MusicPlayer[] {
+  try {
+    return parseMusicPlayers(localStorage.getItem(MUSIC_PLAYERS_STORAGE_KEY) ?? "[]");
+  } catch {
+    return [];
+  }
+}
+
+function saveMusicPlayers(): void {
+  const serialized = JSON.stringify(
+    musicPlayers.map((p) => ({ entity_id: p.entityId, name: p.name, area: p.area, entry: p.entry }))
+  );
+  localStorage.setItem(MUSIC_PLAYERS_STORAGE_KEY, serialized);
+  void mirrorToBridgeStorage(MUSIC_PLAYERS_STORAGE_KEY, serialized);
+}
+
+function visibleMusicPlayers(): MusicPlayer[] {
+  return dom.includeMusicEl.checked ? musicPlayers : [];
+}
+
+function isMusicLevel(level: MenuLevel = state.glassesMenuLevel): boolean {
+  return level.startsWith("music_");
+}
+
+function getMusicPlayer(): MusicPlayer | undefined {
+  return musicPlayers.find((p) => p.entityId === musicPlayerId);
+}
+
+function musicConn() {
+  return { baseUrl: getBaseUrl(), token: getToken(), isLocalDev: useHaProxy };
+}
+
+function musicViewLabel(view: LibraryView): string {
+  return t(`music.view.${view.id}` as Parameters<typeof t>[0]);
+}
+
+// Loading players never fails the room import: without Music Assistant (or with an older HA)
+// the Music row simply stays away, and a failed run keeps the last known players.
+async function refreshMusicPlayers(token: string): Promise<void> {
+  if (!dom.includeMusicEl.checked) return;
+  try {
+    musicPlayers = await loadMusicPlayers({ baseUrl: getBaseUrl(), token, isLocalDev: useHaProxy });
+    saveMusicPlayers();
+    writeLog(`Music Assistant players: ${musicPlayers.length}`);
+  } catch (error) {
+    writeLog(`Music Assistant players not loaded: ${toErrorText(error)}`);
+  }
+}
+
+type MusicAction = { id: string; label: string };
+
+// Fixed rows, so a volume or shuffle change doesn't rebuild the list and move the cursor;
+// what changes (track, volume, shuffle) is in the header.
+function getMusicPlayerActions(): MusicAction[] {
+  const actions: MusicAction[] = [
+    { id: "play_pause", label: t("music.playPause") },
+    { id: "next", label: t("music.next") },
+    { id: "previous", label: t("music.previous") },
+    { id: "volume_up", label: t("music.volumeUp") },
+    { id: "volume_down", label: t("music.volumeDown") },
+    { id: "shuffle", label: t("music.shuffle") },
+  ];
+  for (const view of LIBRARY_VIEWS) actions.push({ id: `view:${view.id}`, label: musicViewLabel(view) });
+  if (musicPlayers.length > 1) actions.push({ id: "move_here", label: t("music.moveHere") });
+  return actions;
+}
+
+function musicStateLabel(entityId: string): string {
+  const s = musicPlayerStates[entityId];
+  if (!s) return "";
+  const lower = s.state.toLowerCase();
+  return lower === "unknown" ? "" : lower.toUpperCase().replace(/_/g, " ");
+}
+
+function getMusicMenuItems(): string[] {
+  switch (state.glassesMenuLevel) {
+    case "music_players":
+      return visibleMusicPlayers().map((p) => {
+        const label = musicStateLabel(p.entityId);
+        if (!label) return p.name;
+        const suffix = ` [${label}]`;
+        return `${truncateItem(p.name, 63 - new TextEncoder().encode(suffix).length)}${suffix}`;
+      });
+    case "music_player":
+      return getMusicPlayerActions().map((a) => a.label);
+    case "music_library":
+      return musicItems.length > 0 ? musicItems.map(musicItemLabel) : [t("music.empty")];
+    case "music_transfer":
+      return musicTransferSources.map((p) => {
+        const s = musicPlayerStates[p.entityId];
+        return s ? `${p.name}: ${nowPlayingLabel(s.state, s.attributes)}` : p.name;
+      });
+    default:
+      return [];
+  }
+}
+
+function getMusicHeaderText(): string {
+  const player = getMusicPlayer();
+  let text: string;
+  switch (state.glassesMenuLevel) {
+    case "music_players":
+      text = t("header.music.players", { count: visibleMusicPlayers().length });
+      break;
+    case "music_player": {
+      const attrs = musicPlayerState?.attributes ?? {};
+      const volume = volumePercent(attrs);
+      const extras = [volume === undefined ? "" : `${volume}%`, attrs.shuffle === true ? t("music.shuffleShort") : ""].filter(Boolean);
+      const now = musicPlayerState ? nowPlayingLabel(musicPlayerState.state, attrs) : "";
+      text = `${player?.name ?? "-"}${extras.length ? ` (${extras.join(", ")})` : ""}${now ? ` | ${now}` : ""}`;
+      break;
+    }
+    case "music_library":
+      text = `${player?.name ?? "-"} | ${musicView ? musicViewLabel(musicView) : ""}`;
+      break;
+    case "music_transfer":
+      text = `${t("music.moveHere")}: ${player?.name ?? "-"}`;
+      break;
+    default:
+      text = "";
+  }
+  // The header is one line about 56 Latin characters wide; past that it is clipped mid-letter.
+  return truncateItem(text, 58);
+}
+
+async function fetchMusicState(entityId: string): Promise<void> {
+  const result = await fetchEntityState(getBaseUrl(), getToken(), useHaProxy, entityId);
+  if (!result) return;
+  musicPlayerStates[entityId] = result;
+  if (entityId === musicPlayerId) musicPlayerState = result;
+}
+
+// Never let a slow link hold up the screen: wait at most 1.2 s, the rest fills in later.
+async function fetchMusicStatesBriefly(entityIds: string[]): Promise<void> {
+  const all = Promise.all(entityIds.map((id) => fetchMusicState(id).catch(() => undefined)));
+  await Promise.race([all, new Promise((resolve) => window.setTimeout(resolve, 1200))]);
+}
+
+function stopMusicPoll(): void {
+  if (musicPollTimer !== null) {
+    window.clearInterval(musicPollTimer);
+    musicPollTimer = null;
+  }
+}
+
+// The header follows the track while the player screen is open.
+function startMusicPoll(): void {
+  stopMusicPoll();
+  musicPollTimer = window.setInterval(() => {
+    if (state.glassesMenuLevel !== "music_player" || !musicPlayerId) return stopMusicPoll();
+    const before = getMusicHeaderText();
+    void fetchMusicState(musicPlayerId)
+      .then(async () => {
+        if (state.glassesMenuLevel === "music_player" && !isHeaderToastActive() && getMusicHeaderText() !== before) {
+          await renderHeaderStatus();
+        }
+      })
+      .catch(() => undefined);
+  }, 4000);
+}
+
+// Changes take a moment to show up in HA, so read the player again a little later.
+function refreshMusicHeaderLater(entityId: string, delayMs: number): void {
+  window.setTimeout(() => {
+    void fetchMusicState(entityId)
+      .then(() => (state.glassesMenuLevel === "music_player" && !isHeaderToastActive() ? renderHeaderStatus() : undefined))
+      .catch(() => undefined);
+  }, delayMs);
+}
+
+async function openMusic(): Promise<void> {
+  const players = visibleMusicPlayers();
+  if (players.length === 0) return;
+  stopStateSync();
+  if (players.length === 1) {
+    await openMusicPlayer(players[0]);
+    return;
+  }
+  setMenuLevel("music_players");
+  await fetchMusicStatesBriefly(players.map((p) => p.entityId));
+  await renderGlassesMenuUi();
+}
+
+async function openMusicPlayer(player: MusicPlayer): Promise<void> {
+  musicPlayerId = player.entityId;
+  musicPlayerState = musicPlayerStates[player.entityId] ?? null;
+  setMenuLevel("music_player");
+  suppressCommandSelectionUntilTs = Date.now() + 400;
+  await fetchMusicStatesBriefly([player.entityId]);
+  await renderGlassesMenuUi();
+  startMusicPoll();
+}
+
+async function backToMusicPlayer(): Promise<void> {
+  setMenuLevel("music_player");
+  await renderGlassesMenuUi();
+  startMusicPoll();
+}
+
+async function musicGoBack(): Promise<void> {
+  switch (state.glassesMenuLevel) {
+    case "music_library":
+    case "music_transfer":
+      await backToMusicPlayer();
+      return;
+    case "music_player":
+      if (visibleMusicPlayers().length > 1) {
+        setMenuLevel("music_players");
+        await renderGlassesMenuUi();
+        void fetchMusicStatesBriefly(visibleMusicPlayers().map((p) => p.entityId)).then(() => {
+          if (state.glassesMenuLevel === "music_players") void runNav(renderGlassesMenuUi);
+        });
+        return;
+      }
+      setMenuLevel("rooms");
+      await renderGlassesMenuUi();
+      return;
+    default:
+      setMenuLevel("rooms");
+      await renderGlassesMenuUi();
+  }
+}
+
+async function showMusicError(label: string, error: unknown): Promise<void> {
+  const reason = toErrorText(error);
+  const friendly = mapHaErrorToUserMessage(reason);
+  haReachability = "bad";
+  updateHealthState();
+  writeLog(`music ${label} failed: ${reason}`);
+  setStatus(`${label}: ${friendly}`);
+  await showHeaderToast(`${label}: ${friendly}`, 2000);
+}
+
+async function runMusicPlayerAction(action: MusicAction): Promise<void> {
+  const player = getMusicPlayer();
+  if (!player) return;
+  const conn = musicConn();
+  const entity = { entity_id: player.entityId };
+  const attrs = musicPlayerState?.attributes ?? {};
+
+  if (action.id.startsWith("view:")) {
+    const view = LIBRARY_VIEWS.find((v) => `view:${v.id}` === action.id);
+    if (!view) return;
+    if (!player.entry) {
+      await showHeaderToast(t("music.noEntry"), 2000);
+      return;
+    }
+    await showHeaderToast(t("music.loading", { view: musicViewLabel(view) }), 20000);
+    try {
+      musicItems = await fetchLibrary(conn, player.entry, view);
+      musicView = view;
+      haReachability = "ok";
+      updateHealthState();
+      clearHeaderToast();
+      setMenuLevel("music_library");
+      suppressCommandSelectionUntilTs = Date.now() + 400;
+      await renderGlassesMenuUi();
+    } catch (error) {
+      await showMusicError(musicViewLabel(view), error);
+    }
+    return;
+  }
+
+  if (action.id === "move_here") {
+    const others = musicPlayers.filter((p) => p.entityId !== player.entityId);
+    await fetchMusicStatesBriefly(others.map((p) => p.entityId));
+    musicTransferSources = others.filter((p) => {
+      const s = musicPlayerStates[p.entityId]?.state.toLowerCase();
+      return s === "playing" || s === "paused";
+    });
+    if (musicTransferSources.length === 0) {
+      await showHeaderToast(t("music.noOtherPlayers"), 1800);
+      return;
+    }
+    setMenuLevel("music_transfer");
+    suppressCommandSelectionUntilTs = Date.now() + 400;
+    await renderGlassesMenuUi();
+    return;
+  }
+
+  let service: string;
+  let data: Record<string, unknown> = entity;
+  switch (action.id) {
+    case "play_pause":
+      service = "media_play_pause";
+      break;
+    case "next":
+      service = "media_next_track";
+      break;
+    case "previous":
+      service = "media_previous_track";
+      break;
+    case "volume_up":
+    case "volume_down": {
+      // Fine 5% steps from the current level; players that don't report a level get HA's own step.
+      const step = volumeStepData(attrs, action.id === "volume_up" ? 0.05 : -0.05);
+      service = step ? "volume_set" : action.id;
+      data = step ? { ...entity, ...step } : entity;
+      break;
+    }
+    case "shuffle":
+      service = "shuffle_set";
+      data = { ...entity, shuffle: attrs.shuffle !== true };
+      break;
+    default:
+      return;
+  }
+
+  try {
+    await callAction(conn, "media_player", service, data);
+    haReachability = "ok";
+    updateHealthState();
+    // Show the change at once; the next state read corrects it.
+    if (musicPlayerState) {
+      const next = { state: musicPlayerState.state, attributes: { ...musicPlayerState.attributes } };
+      if (service === "media_play_pause") next.state = next.state === "playing" ? "paused" : "playing";
+      if (service === "volume_set") next.attributes.volume_level = data.volume_level;
+      if (service === "shuffle_set") next.attributes.shuffle = data.shuffle;
+      musicPlayerState = next;
+    }
+    writeLog(`music ${player.name}: ${action.label} -> OK`);
+    let toast = action.label;
+    if (service === "shuffle_set") toast = data.shuffle ? t("music.shuffleOn") : t("music.shuffleOff");
+    if (service === "volume_set") toast = `${action.label}: ${Math.round(Number(data.volume_level) * 100)}%`;
+    await renderHeaderStatus();
+    await showHeaderToast(toast, 900);
+    refreshMusicHeaderLater(player.entityId, 1200);
+  } catch (error) {
+    await showMusicError(action.label, error);
+  }
+}
+
+async function handleMusicSelection(idx: number): Promise<void> {
+  const level = state.glassesMenuLevel;
+  if (level === "music_players") {
+    const player = visibleMusicPlayers()[idx];
+    if (player) await openMusicPlayer(player);
+    return;
+  }
+  if (Date.now() < suppressCommandSelectionUntilTs) {
+    writeLog("ignored music selection during transition guard window");
+    return;
+  }
+  if (level === "music_player") {
+    const action = getMusicPlayerActions()[idx];
+    if (action) await runMusicPlayerAction(action);
+    return;
+  }
+  const player = getMusicPlayer();
+  if (!player) return;
+  if (level === "music_library") {
+    const item = musicItems[idx];
+    if (!item) return;
+    try {
+      await callAction(musicConn(), "music_assistant", "play_media", playRequest(player.entityId, item), false, 15000);
+      haReachability = "ok";
+      updateHealthState();
+      writeLog(`music ${player.name}: play ${item.uri}`);
+      await backToMusicPlayer();
+      await showHeaderToast(t("music.playing", { name: item.name }), 1500);
+      refreshMusicHeaderLater(player.entityId, 1800);
+    } catch (error) {
+      await showMusicError(item.name, error);
+    }
+    return;
+  }
+  if (level === "music_transfer") {
+    const source = musicTransferSources[idx];
+    if (!source) return;
+    try {
+      await callAction(musicConn(), "music_assistant", "transfer_queue", transferRequest(source.entityId, player.entityId), false, 15000);
+      haReachability = "ok";
+      updateHealthState();
+      writeLog(`music: moved ${source.entityId} -> ${player.entityId}`);
+      await backToMusicPlayer();
+      await showHeaderToast(t("music.moved"), 1500);
+      refreshMusicHeaderLater(player.entityId, 1800);
+    } catch (error) {
+      await showMusicError(t("music.moveHere"), error);
+    }
+  }
+}
+
 function applyRooms(nextRooms: Room[], preferredSelection?: { roomId: string; lampId: string }): void {
   const supportedRooms = nextRooms
     .map((room) => ({
@@ -1306,18 +1767,19 @@ async function loadRoomsFromHomeAssistantAction(options?: { silent?: boolean }):
       noAreaLabel: t("menu.noArea"),
     });
     applyRooms(importedRooms, { roomId: state.selectedRoomId, lampId: state.selectedLampId });
+    await refreshMusicPlayers(token);
     haReachability = "ok";
     updateHealthState();
     // The glasses still show the old list; selecting from it would hit the wrong device.
     if (state.glassesUiCreated) {
-      if (!hasRooms(state) || !getSelectedRoom(state)) setMenuLevel("rooms");
+      if (isMusicLevel() ? !getMusicPlayer() : !hasRooms(state) || !getSelectedRoom(state)) setMenuLevel("rooms");
       if (JSON.stringify(getMenuItems()) !== menuBefore) await renderGlassesMenuUi();
     }
     // The entity list changed, so the WebSocket subscription has to be renewed.
     stateSync.restart();
     const lampCount = importedRooms.reduce((sum, room) => sum + room.lamps.length, 0);
     writeLog(t("log.importedFromHa", { rooms: importedRooms.length, entities: lampCount }));
-    if (lampCount === 0) {
+    if (lampCount === 0 && visibleMusicPlayers().length === 0) {
       setEmptyHeaderStatus(t("header.rooms.noLamps"));
       await notifyUser(t("menu.noLampsInHa"), t("menu.noLampsInHa"), t("toast.noLampsFound"), 1600);
       return;
@@ -1343,7 +1805,7 @@ async function deployLampUi(): Promise<void> {
   state.glassesUiCreated = false;
   setMenuLevel("rooms");
   await renderGlassesMenuUi();
-  if (!hasRooms(state)) {
+  if (!hasRooms(state) && visibleMusicPlayers().length === 0) {
     setEmptyHeaderStatus(t("header.rooms.none"));
     writeLog(t("log.noRoomsLoaded"));
     setStatus(t("status.noRoomsLoaded"));
@@ -1402,7 +1864,7 @@ dom.lampSelectEl.addEventListener("change", () => {
 // The web controls and the glasses share one selection. If the glasses show a room or device
 // list, redraw it so a click on the glasses acts on what is actually displayed.
 function rerenderGlassesAfterWebSelection(): void {
-  if (!state.glassesUiCreated || state.glassesMenuLevel === "rooms") return;
+  if (!state.glassesUiCreated || state.glassesMenuLevel === "rooms" || isMusicLevel()) return;
   menuPage = 0;
   void runNav(renderGlassesMenuUi);
 }
@@ -1428,6 +1890,21 @@ dom.tokenInput.addEventListener("input", () => {
 });
 
 dom.includeScenesEl.addEventListener("change", persistLoadOptions);
+dom.includeMusicEl.addEventListener("change", () => {
+  persistLoadOptions();
+  if (!state.glassesUiCreated) return;
+  // The Music row appears or goes away; leave the music screens when it is switched off.
+  if (isMusicLevel() || state.glassesMenuLevel === "rooms") {
+    if (!dom.includeMusicEl.checked) setMenuLevel("rooms");
+    void runNav(renderGlassesMenuUi);
+  }
+  if (dom.includeMusicEl.checked && musicPlayers.length === 0 && hasBaseUrl() && hasToken()) {
+    void run(async () => {
+      await refreshMusicPlayers(getToken());
+      if (state.glassesMenuLevel === "rooms") await renderGlassesMenuUi();
+    });
+  }
+});
 dom.domainChecksEl.addEventListener("change", persistLoadOptions);
 
 dom.deployBtn.addEventListener("click", () => run(deployLampUi));

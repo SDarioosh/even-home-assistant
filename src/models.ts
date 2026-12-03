@@ -88,7 +88,15 @@ export type Room = {
   lamps: Lamp[];
 };
 
-export type MenuLevel = "rooms" | "lamps" | "commands";
+export type MenuLevel =
+  | "rooms"
+  | "lamps"
+  | "commands"
+  // Music Assistant: its players, one player's controls, a library list, and players to move music from.
+  | "music_players"
+  | "music_player"
+  | "music_library"
+  | "music_transfer";
 
 export const ENTITY_COMMANDS: LampCommand[] = [
   { id: "on", label: "Turn on", service: "turn_on", optimisticState: "ON", domains: ON_OFF_DOMAINS },

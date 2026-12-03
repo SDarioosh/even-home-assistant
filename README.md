@@ -27,11 +27,23 @@ _Captured in the Even Hub simulator against the bundled mock Home Assistant._
 - Room actions for lights (all on, all off, brighter, dimmer) and a global **All off** for lights.
 - Live state through the Home Assistant WebSocket, with polling as a fallback.
 - Hidden entities (hidden in Home Assistant's entity settings) and light groups are skipped.
+- **Music Assistant** (see below): a **Music** row on the first screen.
 
 Glasses controls: scroll up/down to move, click to select, double-click to go back (or close the app from the room list).
 Lists longer than 20 rows (the glasses' limit) are split into pages with "More ›" and "‹ Previous" rows.
 
 Commands a device can't do are hidden, based on what Home Assistant reports (for example, no Brighter on an on/off-only light, only the thermostat modes it supports). Thermostat steps stay inside its min/max and also work in heat/cool range mode.
+
+## Music Assistant
+
+If Home Assistant has the [Music Assistant integration](https://www.home-assistant.io/integrations/music_assistant) (Music Assistant server 2.4 or later), the first screen gets a **Music (n)** row. It goes through Home Assistant, so it works over Nabu Casa like everything else.
+
+- **Players:** every Music Assistant speaker, with what it is doing. With only one speaker the app goes straight to it.
+- **Player screen:** the header shows the speaker, volume, shuffle and the current track. Rows: Play/Pause, Next track, Previous track, Volume up/down (5% steps), Shuffle on/off, then the library.
+- **Library:** Favorites (playlists, albums, radio, artists and tracks you marked as favorite), Playlists, Albums, Artists, Radio and Recently played. Click an item to play it on the speaker; the app goes back to the player screen.
+- **Move music here:** lists the other speakers that are playing or paused; click one to move its queue to this speaker.
+
+The Music row needs the token's user to be an administrator, because the app finds the speakers with Home Assistant's template API (like the room import). Turn it off with *Load Music Assistant players* in the phone settings.
 
 ## Setup with Nabu Casa
 
@@ -77,6 +89,7 @@ This writes `app.local.json` (gitignored) with your HTTPS and WSS origins and bu
 npm install
 npm run mock-ha     # fake Home Assistant on http://127.0.0.1:8123 with sample rooms and devices
 MOCK_HA_FIXTURE=edge npm run mock-ha   # adds a 25-device room, long/non-Latin/duplicate names, a heat/cool thermostat
+MOCK_HA_NO_MUSIC=1 npm run mock-ha     # without Music Assistant (the mock has two players and a library by default)
 npm run dev         # Vite on :3000
 npm run sim         # Even Hub simulator with automation API on :9898
 npm run sim:drive -- shot rooms        # save docs/sim/rooms.png
@@ -104,6 +117,7 @@ src/
   stateSync.ts       HA WebSocket state_changed sync with polling fallback
   models.ts          device types and their commands
   menu.ts            glasses menu items
+  music.ts           Music Assistant players, library and play calls
   i18n.ts            English and German text
   ui/glasses.ts      Even SDK containers
   ui/webControls.ts  phone settings page

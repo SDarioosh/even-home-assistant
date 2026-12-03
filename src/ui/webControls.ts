@@ -13,6 +13,7 @@ export type WebDom = {
   loadHaBtn: HTMLButtonElement;
   loadHaEmptyBtn: HTMLButtonElement;
   includeScenesEl: HTMLInputElement;
+  includeMusicEl: HTMLInputElement;
   domainChecksEl: HTMLDivElement;
   baseUrlInput: HTMLInputElement;
   tokenInput: HTMLInputElement;
@@ -60,6 +61,7 @@ export function initWebUi(app: HTMLDivElement): WebDom {
             ).join("")}
           </div>
           <label class="switch-line"><input id="include-scenes" type="checkbox" /> ${t("label.includeScenes")}</label>
+          <label class="switch-line"><input id="include-music" type="checkbox" /> ${t("label.includeMusic")}</label>
           <p class="muted origin-hint">${t("label.appOrigin")} <code>${window.location.origin}</code></p>
           <div class="actions">
             <button id="btn-save-base">${t("button.testConnection")}</button>
@@ -108,6 +110,7 @@ export function initWebUi(app: HTMLDivElement): WebDom {
     loadHaBtn: mustQuery<HTMLButtonElement>("#btn-load-ha"),
     loadHaEmptyBtn: mustQuery<HTMLButtonElement>("#btn-load-ha-empty"),
     includeScenesEl: mustQuery<HTMLInputElement>("#include-scenes"),
+    includeMusicEl: mustQuery<HTMLInputElement>("#include-music"),
     domainChecksEl: mustQuery<HTMLDivElement>("#domain-checks"),
     baseUrlInput: mustQuery<HTMLInputElement>("#base-url"),
     tokenInput: mustQuery<HTMLInputElement>("#ha-token"),
