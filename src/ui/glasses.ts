@@ -46,8 +46,8 @@ export async function renderGlassesMenu(
   const list = new ListContainerProperty({
     xPosition: 20,
     yPosition: 68,
-    width: 260,
-    height: 190,
+    width: 536,
+    height: 212,
     containerID: APP_LIST_CONTAINER_ID,
     containerName: APP_LIST_CONTAINER_NAME,
     isEventCapture: 1,
@@ -60,7 +60,7 @@ export async function renderGlassesMenu(
   const headerText = new TextContainerProperty({
     xPosition: 20,
     yPosition: 8,
-    width: 260,
+    width: 536,
     height: 28,
     containerID: APP_HEADER_CONTAINER_ID,
     containerName: "lamp-header",
@@ -71,7 +71,7 @@ export async function renderGlassesMenu(
   const toastText = new TextContainerProperty({
     xPosition: 20,
     yPosition: 36,
-    width: 260,
+    width: 536,
     height: 28,
     containerID: APP_TOAST_CONTAINER_ID,
     containerName: "lamp-toast",

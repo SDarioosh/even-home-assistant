@@ -1,3 +1,4 @@
+import { normalizeEntityState } from "./entityState";
 import type { EntityDomain, Lamp, LampCommand, Room } from "./models";
 
 const HA_MDNS_CANDIDATES = [
@@ -105,6 +106,7 @@ export async function discoverHomeAssistant(isLocalDev: boolean, onLog?: (msg: s
 }
 
 const SCENES_GROUP_TOKEN = "__EVEN_SCENES_GROUP__";
+const SCRIPTS_GROUP_TOKEN = "__EVEN_SCRIPTS_GROUP__";
 const NO_AREA_TOKEN = "__EVEN_NO_AREA__";
 
 export function haApiUrl(baseUrl: string, isLocalDev: boolean, path: string): string {
@@ -112,24 +114,39 @@ export function haApiUrl(baseUrl: string, isLocalDev: boolean, path: string): st
   return `${baseUrl}${path}`;
 }
 
+type HaRequest = { method: "POST"; url: string; body: Record<string, unknown> };
+
+function buildServiceBody(
+  domain: EntityDomain,
+  entityId: string | string[],
+  cmd: LampCommand,
+  extra?: Record<string, unknown>
+): Record<string, unknown> {
+  const body: Record<string, unknown> = { entity_id: entityId, ...(cmd.data ?? {}), ...(extra ?? {}) };
+  if (domain === "light" && cmd.brightnessPct !== undefined) {
+    body.brightness_pct = cmd.brightnessPct;
+  } else if (domain === "light" && cmd.brightnessStepPct !== undefined) {
+    body.brightness_step_pct = cmd.brightnessStepPct;
+  }
+  return body;
+}
+
+// Scenes and scripts only support "turn_on"; everything else calls the command's service on its own domain.
+function serviceFor(domain: EntityDomain, cmd: LampCommand): string {
+  return domain === "scene" || domain === "script" ? "turn_on" : cmd.service;
+}
+
 export function buildHaRequest(
   baseUrl: string,
   isLocalDev: boolean,
   lamp: Lamp,
-  cmd: LampCommand
-): { method: "POST"; url: string; body: Record<string, unknown> } {
-  const serviceDomain = lamp.domain === "scene" ? "scene" : lamp.domain;
-  const service = lamp.domain === "scene" ? "turn_on" : cmd.service;
-  const body: Record<string, unknown> = { entity_id: lamp.pathPrefix };
-  if (lamp.domain === "light" && cmd.brightnessPct !== undefined) {
-    body.brightness_pct = cmd.brightnessPct;
-  } else if (lamp.domain === "light" && cmd.brightnessStepPct !== undefined) {
-    body.brightness_step_pct = cmd.brightnessStepPct;
-  }
+  cmd: LampCommand,
+  extra?: Record<string, unknown>
+): HaRequest {
   return {
     method: "POST",
-    url: haApiUrl(baseUrl, isLocalDev, `/api/services/${serviceDomain}/${service}`),
-    body,
+    url: haApiUrl(baseUrl, isLocalDev, `/api/services/${lamp.domain}/${serviceFor(lamp.domain, cmd)}`),
+    body: buildServiceBody(lamp.domain, lamp.pathPrefix, cmd, extra),
   };
 }
 
@@ -139,20 +156,30 @@ export function buildHaRequestForEntityIds(
   domain: EntityDomain,
   entityIds: string[],
   cmd: LampCommand
-): { method: "POST"; url: string; body: Record<string, unknown> } {
-  const serviceDomain = domain === "scene" ? "scene" : domain;
-  const service = domain === "scene" ? "turn_on" : cmd.service;
-  const body: Record<string, unknown> = { entity_id: entityIds };
-  if (domain === "light" && cmd.brightnessPct !== undefined) {
-    body.brightness_pct = cmd.brightnessPct;
-  } else if (domain === "light" && cmd.brightnessStepPct !== undefined) {
-    body.brightness_step_pct = cmd.brightnessStepPct;
-  }
+): HaRequest {
   return {
     method: "POST",
-    url: haApiUrl(baseUrl, isLocalDev, `/api/services/${serviceDomain}/${service}`),
-    body,
+    url: haApiUrl(baseUrl, isLocalDev, `/api/services/${domain}/${serviceFor(domain, cmd)}`),
+    body: buildServiceBody(domain, entityIds, cmd),
   };
+}
+
+export async function fetchEntityState(
+  baseUrl: string,
+  token: string,
+  isLocalDev: boolean,
+  entityId: string
+): Promise<{ state: string; attributes: Record<string, unknown> } | null> {
+  if (!token) return null;
+  const response = await fetch(haApiUrl(baseUrl, isLocalDev, `/api/states/${encodeURIComponent(entityId)}`), {
+    method: "GET",
+    headers: { Authorization: `Bearer ${token}` },
+  });
+  if (!response.ok) return null;
+  const payload = (await response.json()) as { state?: unknown; attributes?: unknown };
+  const attributes =
+    payload.attributes && typeof payload.attributes === "object" ? (payload.attributes as Record<string, unknown>) : {};
+  return { state: String(payload.state ?? "unknown"), attributes };
 }
 
 export async function fetchLampState(
@@ -161,17 +188,9 @@ export async function fetchLampState(
   isLocalDev: boolean,
   lamp: Lamp
 ): Promise<string> {
-  if (!token) return "UNKNOWN";
-  const response = await fetch(haApiUrl(baseUrl, isLocalDev, `/api/states/${encodeURIComponent(lamp.pathPrefix)}`), {
-    method: "GET",
-    headers: { Authorization: `Bearer ${token}` },
-  });
-  if (!response.ok) return "UNKNOWN";
-  const payload = (await response.json()) as { state?: unknown };
-  const raw = String(payload.state ?? "unknown").toLowerCase();
-  if (raw === "on") return "ON";
-  if (raw === "off") return "OFF";
-  return raw.toUpperCase();
+  const result = await fetchEntityState(baseUrl, token, isLocalDev, lamp.pathPrefix);
+  if (!result) return "UNKNOWN";
+  return normalizeEntityState(lamp.pathPrefix, result.state, result.attributes);
 }
 
 function normalizeId(value: string): string {
@@ -181,39 +200,43 @@ function normalizeId(value: string): string {
     .replace(/^_+|_+$/g, "");
 }
 
+function templateBlockForDomain(domain: EntityDomain, areaExpr: string): string {
+  // Light groups (entities that wrap other lights) are skipped so a room does not list a light twice.
+  const groupFilter = domain === "light" ? " and e.attributes.entity_id is not defined" : "";
+  return `{% for e in states.${domain} if not is_hidden_entity(e.entity_id)${groupFilter} %}
+{% set ns.items = ns.items + [ {
+  "entity_id": e.entity_id,
+  "name": e.name,
+  "area": ${areaExpr},
+  "state": e.state,
+  "temperature": e.attributes.temperature if e.attributes.temperature is defined else none,
+  "current_position": e.attributes.current_position if e.attributes.current_position is defined else none
+} ] %}
+{% endfor %}`;
+}
+
 export async function loadRoomsFromHomeAssistant(
   baseUrl: string,
   token: string,
   isLocalDev: boolean,
-  options?: { includeScenes?: boolean; scenesGroupLabel?: string; noAreaLabel?: string }
+  options?: {
+    domains?: EntityDomain[];
+    includeScenes?: boolean;
+    scenesGroupLabel?: string;
+    scriptsGroupLabel?: string;
+    noAreaLabel?: string;
+  }
 ): Promise<Room[]> {
   const includeScenes = options?.includeScenes === true;
+  const deviceDomains: EntityDomain[] = (options?.domains ?? ["light"]).filter((d) => d !== "scene" && d !== "script");
   const scenesGroupLabel = options?.scenesGroupLabel?.trim() || "Scenes";
+  const scriptsGroupLabel = options?.scriptsGroupLabel?.trim() || "Scripts";
   const noAreaLabel = options?.noAreaLabel?.trim() || "No room";
-  const blocks = [
-    `{% for e in states.light %}`,
-    `{% if e.attributes.entity_id is not defined %}`,
-    `{% set ns.items = ns.items + [ {
-  "entity_id": e.entity_id,
-  "name": e.name,
-  "area": area_name(e.entity_id) if area_name(e.entity_id) else "${NO_AREA_TOKEN}",
-  "state": e.state
-} ] %}`,
-    `{% endif %}`,
-    `{% endfor %}`,
-  ];
-
+  const areaExpr = `area_name(e.entity_id) if area_name(e.entity_id) else "${NO_AREA_TOKEN}"`;
+  const blocks = deviceDomains.map((domain) => templateBlockForDomain(domain, areaExpr));
   if (includeScenes) {
-    blocks.push(
-      `{% for e in states.scene %}`,
-      `{% set ns.items = ns.items + [ {
-  "entity_id": e.entity_id,
-  "name": e.name,
-  "area": "${SCENES_GROUP_TOKEN}",
-  "state": e.state
-} ] %}`,
-      `{% endfor %}`
-    );
+    blocks.push(templateBlockForDomain("scene", `"${SCENES_GROUP_TOKEN}"`));
+    blocks.push(templateBlockForDomain("script", `"${SCRIPTS_GROUP_TOKEN}"`));
   }
 
   const template = `
@@ -241,44 +264,46 @@ ${blocks.join("\n")}
     throw new Error("Unexpected template response");
   }
 
-  const byArea = new Map<string, { label: string; lamps: Lamp[]; isScenesGroup: boolean; isNoArea: boolean }>();
+  type Bucket = { label: string; lamps: Lamp[]; group: "area" | "scenes" | "scripts" | "none" };
+  const byArea = new Map<string, Bucket>();
   for (const item of parsed) {
     if (!item || typeof item !== "object") continue;
-    const row = item as { entity_id?: unknown; name?: unknown; area?: unknown; state?: unknown };
+    const row = item as Record<string, unknown>;
     if (typeof row.entity_id !== "string" || typeof row.name !== "string") continue;
-    const domainRaw = row.entity_id.split(".")[0];
-    const domain: EntityDomain =
-      domainRaw === "light" || domainRaw === "scene" ? domainRaw : "light";
-    const areaLabelRaw = typeof row.area === "string" && row.area.trim() ? row.area.trim() : NO_AREA_TOKEN;
-    const isScenesGroup = areaLabelRaw === SCENES_GROUP_TOKEN;
-    const isNoArea = areaLabelRaw === NO_AREA_TOKEN;
-    const areaKey = isScenesGroup ? SCENES_GROUP_TOKEN : isNoArea ? NO_AREA_TOKEN : areaLabelRaw;
-    const areaLabel = isScenesGroup ? scenesGroupLabel : isNoArea ? noAreaLabel : areaLabelRaw;
-    const rawState = String(row.state ?? "unknown").toLowerCase();
-    const normalizedState =
-      rawState === "on" ? "ON" : rawState === "off" ? "OFF" : rawState === "unavailable" ? "UNAVAILABLE" : rawState.toUpperCase();
-    const bucket = byArea.get(areaKey) ?? { label: areaLabel, lamps: [], isScenesGroup, isNoArea };
+    const domain = row.entity_id.split(".")[0] as EntityDomain;
+    if (!deviceDomains.includes(domain) && !(includeScenes && (domain === "scene" || domain === "script"))) continue;
+    const areaRaw = typeof row.area === "string" && row.area.trim() ? row.area.trim() : NO_AREA_TOKEN;
+    const group: Bucket["group"] =
+      areaRaw === SCENES_GROUP_TOKEN ? "scenes" : areaRaw === SCRIPTS_GROUP_TOKEN ? "scripts" : areaRaw === NO_AREA_TOKEN ? "none" : "area";
+    const label =
+      group === "scenes" ? scenesGroupLabel : group === "scripts" ? scriptsGroupLabel : group === "none" ? noAreaLabel : areaRaw;
+    const bucket = byArea.get(areaRaw) ?? { label, lamps: [], group };
     bucket.lamps.push({
       id: normalizeId(row.entity_id),
       label: row.name,
       pathPrefix: row.entity_id,
       domain,
-      initialState: normalizedState,
+      initialState: normalizeEntityState(row.entity_id, row.state, row),
     });
-    byArea.set(areaKey, bucket);
+    byArea.set(areaRaw, bucket);
   }
 
+  // Real rooms first (alphabetical), then "No room", then scenes and scripts.
+  const groupOrder: Record<Bucket["group"], number> = { area: 0, none: 1, scenes: 2, scripts: 3 };
   return Array.from(byArea.values())
-    .sort((a, b) => {
-      if (a.isScenesGroup && !b.isScenesGroup) return 1;
-      if (!a.isScenesGroup && b.isScenesGroup) return -1;
-      return a.label.localeCompare(b.label, "de");
-    })
+    .sort((a, b) => groupOrder[a.group] - groupOrder[b.group] || a.label.localeCompare(b.label))
     .map((bucket) => ({
-      id: bucket.isScenesGroup ? "scenes_group" : bucket.isNoArea ? "no_area" : normalizeId(bucket.label),
+      id:
+        bucket.group === "scenes"
+          ? "scenes_group"
+          : bucket.group === "scripts"
+            ? "scripts_group"
+            : bucket.group === "none"
+              ? "no_area"
+              : normalizeId(bucket.label),
       label: bucket.label,
       lamps: bucket.lamps
-        .sort((a, b) => a.label.localeCompare(b.label, "de"))
+        .sort((a, b) => a.label.localeCompare(b.label))
         .filter((lamp) => lamp.pathPrefix.trim() !== ""),
     }))
     .filter((room) => room.lamps.length > 0);

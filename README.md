@@ -1,189 +1,110 @@
 # Even Home Assistant
 
-Smart-home control app for **Even Realities G2** glasses with **Home Assistant** integration.
+Control your **Home Assistant** smart home from **Even Realities G2** glasses, including from away from home through **Nabu Casa** (Home Assistant Cloud).
 
-The app runs as an Even Hub web app, renders a menu on-device, and controls Home Assistant entities (currently lights and scenes) with fast state feedback and local persistence.
+The app runs as an Even Hub web app inside the Even phone app. It shows your Home Assistant rooms on the glasses, lets you pick a device and run a command, and keeps states live over the Home Assistant WebSocket API.
 
-## Table of Contents
+Forked from [maik353-debug/even-home-assistant](https://github.com/maik353-debug/even-home-assistant), which built the original rooms → lamps → commands menu for lights and scenes on a home network.
 
-- [Features](#features)
-- [Tech Stack](#tech-stack)
-- [Project Structure](#project-structure)
-- [Requirements](#requirements)
-- [Quick Start](#quick-start)
-- [UI Workflow (Screenshots)](#ui-workflow-screenshots)
-- [Configuration](#configuration)
-- [Run Modes](#run-modes)
-- [Packaging and Deployment (.ehpk)](#packaging-and-deployment-ehpk)
-- [How It Works](#how-it-works)
-- [Security Notes](#security-notes)
-- [Troubleshooting](#troubleshooting)
+| Rooms | Room | Thermostat | Unlock asks twice |
+|---|---|---|---|
+| ![Rooms](docs/sim/01-rooms.png) | ![Bedroom](docs/sim/02-bedroom.png) | ![Thermostat](docs/sim/05-thermostat-warmer.png) | ![Unlock](docs/sim/09-unlock-confirm.png) |
+
+_Captured in the Even Hub simulator against the bundled mock Home Assistant._
 
 ## Features
 
-- 3-level glasses navigation: `Rooms -> Entities -> Commands`
-- Dynamic room/entity import from Home Assistant
-- Manual refresh action directly in the root glasses menu
-- Optimistic state updates with follow-up state confirmation
-- HA WebSocket sync with polling fallback
-- Empty-state handling with feedback and toast error messages
-- Local persistence for:
-  - Home Assistant URL
-  - HA token
-  - imported rooms/entities
-  - selected room/entity
-  - cached entity state
+- Glasses menu: **Rooms → Devices → Commands**. Rooms come from your Home Assistant areas; devices without an area go under "No room".
+- Device types (pick which ones to load in the phone settings):
+  - Lights: on, off, toggle, brighter, dimmer
+  - Switches and on/off helpers: on, off, toggle
+  - Fans: on, off, toggle, faster, slower
+  - Covers (blinds, garage doors): open, close, stop
+  - Locks: lock, unlock (unlock needs a second click within 4 seconds)
+  - Thermostats: warmer/cooler by one degree, heat, cool, auto, off
+  - Media players: play/pause, next track, volume up/down, off
+  - Scenes and scripts: listed in their own groups, and a click runs them
+- Room actions for lights (all on, all off, brighter, dimmer) and a global **All off** for lights.
+- Live state through the Home Assistant WebSocket, with polling as a fallback.
+- Hidden entities (hidden in Home Assistant's entity settings) and light groups are skipped.
 
-## Tech Stack
+Glasses controls: scroll up/down to move, click to select, double-click to go back (or close the app from the room list).
 
-- TypeScript
-- Vite
-- `@evenrealities/even_hub_sdk`
-- `@evenrealities/evenhub-cli`
-- `@evenrealities/evenhub-simulator`
+## Setup with Nabu Casa
 
-## Project Structure
+1. **Your remote URL.** In Home Assistant open *Settings → Home Assistant Cloud* and copy the remote URL, which looks like `https://abc123.ui.nabu.casa`.
+2. **A token.** Open your profile, then *Security → Long-lived access tokens → Create token*. A dedicated Home Assistant user with only the access you want is safer than your admin account.
+3. **Allow the app in CORS.** The phone settings page shows the app's origin under "App origin". Add it to `configuration.yaml` and restart Home Assistant:
 
-```text
-src/
-  main.ts                 # App orchestration, bridge lifecycle, menu state, command execution
-  haApi.ts                # Home Assistant REST calls and mapping to app models
-  stateSync.ts            # HA WebSocket + fallback polling state synchronization
-  menu.ts                 # Menu item generation and robust index resolution
-  models.ts               # Domain models and command definitions
-  config.ts               # Storage keys and bootstrap/env config
-  errors.ts               # Error normalization and user-facing HA error mapping
-  state/
-    appState.ts           # Core in-memory app state and selectors
-    persistence.ts        # Local persistence serialization/deserialization
-  ui/
-    glasses.ts            # Even SDK container creation/rebuild/update
-    webControls.ts        # Browser control panel UI helpers
-```
+   ```yaml
+   http:
+     cors_allowed_origins:
+       - <origin shown in the app>
+   ```
 
-## Requirements
+   This step is not needed while running from the dev server (see below), because the dev server proxies requests to Home Assistant.
+4. **Enter the URL and token** in the app's phone settings, press *Test connection*, then *Load rooms from HA* and *Deploy to glasses*.
 
-- Node.js 20+ (recommended)
-- npm
-- Home Assistant instance reachable from your device/simulator
-- Long-Lived Access Token from Home Assistant
+The token is stored only on your phone (Even app storage). It is never written into the build.
 
-## Quick Start
+## Getting it onto your glasses
+
+**From a dev server (quickest).** Run the dev server on a computer your phone can reach. With Tailscale on the phone, use the computer's Tailscale address:
 
 ```bash
 npm install
+echo "HA_PROXY_TARGET=https://abc123.ui.nabu.casa" > .env.local
 npm run dev
+npx evenhub qr --url http://<computer-tailscale-ip>:3000
 ```
 
-Open:
-- local browser: `http://localhost:3000`
-- phone in same LAN: `http://<your-pc-lan-ip>:3000`
+Scan the QR code in the Even app. In this mode Home Assistant calls go through the dev server's `/ha` proxy, so no CORS setup is needed.
 
-Then in the app:
-1. Enter Home Assistant URL and token
-2. Click `Verbindung testen`
-3. Click `Load rooms from HA`
-4. Click `Deploy to glasses`
+**As a package.** Even Hub only lets a packaged app reach origins listed in its manifest, with no wildcards, so the package is built for your URL:
 
-## UI Workflow (Screenshots)
+```bash
+npm run pack -- https://abc123.ui.nabu.casa
+```
 
-1. Web controls: configure Home Assistant, test connection, load rooms, and deploy to glasses.
+This writes `app.local.json` (gitignored) with your HTTPS and WSS origins and builds `home-assistant.ehpk`. Install it through your Even Hub developer account (`npx evenhub upload home-assistant.ehpk`). The pack script refuses to run if `VITE_HA_TOKEN` is set, so a token can't end up inside the package.
 
-![Web controls UI (dark theme)](public/workflow-01-web-ui-dark.png)
+## Development
 
-2. Glasses root menu: pick a room or refresh Home Assistant data.
+```bash
+npm install
+npm run mock-ha     # fake Home Assistant on http://127.0.0.1:8123 with sample rooms and devices
+npm run dev         # Vite on :3000
+npm run sim         # Even Hub simulator with automation API on :9898
+npm run sim:drive -- shot rooms        # save docs/sim/rooms.png
+npm run sim:drive -- input down        # click | double_click | up | down
+npm run typecheck
+```
 
-![Glasses rooms menu](public/workflow-02-glasses-rooms.png)
-
-3. Room level: use room-wide actions or choose a lamp.
-
-![Glasses lamps menu](public/workflow-03-glasses-lamps.png)
-
-4. Command level: execute the lamp command (on/off/toggle/dim).
-
-![Glasses commands menu](public/workflow-04-glasses-commands.png)
-
-## Configuration
-
-The app supports optional local bootstrap values via `.env.local`:
+For the mock, put this in `.env.local`:
 
 ```env
-VITE_HA_BASE_URL=http://<your-ha-host>:8123
-VITE_HA_TOKEN=<your-long-lived-token>
+VITE_HA_BASE_URL=http://127.0.0.1:8123
+VITE_HA_TOKEN=mock-token
+HA_PROXY_TARGET=http://127.0.0.1:8123
 ```
 
-Notes:
-- `.env.local` is ignored by git.
-- Runtime edits in the UI are persisted and reused on restart.
+(`VITE_*` values are for local development only.) On Linux the simulator needs `libwebkit2gtk-4.1-0` and a display; `xvfb-run -a npm run sim` works headless.
 
-## Run Modes
+## Project structure
 
-### Browser + Dev Server
-
-```bash
-npm run dev
+```text
+src/
+  main.ts            app flow, glasses events, command execution
+  haApi.ts           Home Assistant REST calls and room import (template API)
+  entityState.ts     raw HA state -> short label shown on the glasses
+  stateSync.ts       HA WebSocket state_changed sync with polling fallback
+  models.ts          device types and their commands
+  menu.ts            glasses menu items
+  i18n.ts            English and German text
+  ui/glasses.ts      Even SDK containers
+  ui/webControls.ts  phone settings page
+scripts/
+  mock-ha.mjs        fake Home Assistant for development
+  sim-drive.mjs      simulator automation (screenshots, gestures)
+  pack.mjs           build a package for your Home Assistant URL
 ```
-
-### Simulator
-
-```bash
-npm run sim
-```
-
-### QR for Even Hub App
-
-```bash
-npm run qr
-```
-
-## Packaging and Deployment (.ehpk)
-
-Build and package for distribution:
-
-```bash
-npm run pack
-```
-
-This produces `app.ehpk` from:
-- `app.json`
-- `dist/`
-
-## How It Works
-
-1. App boot:
-   - hydrate local/bridge storage
-   - restore previous app state if available
-2. Data load:
-   - query Home Assistant template API
-   - map entities to `Room[]`
-3. Glasses UI:
-   - create or rebuild startup containers
-   - render current menu level + header + toast
-4. Command execution:
-   - send REST call to HA service endpoint
-   - apply optimistic state
-   - verify actual state after command
-5. Background sync:
-   - subscribe to HA `state_changed` events over WebSocket
-   - fallback polling if WebSocket is unavailable
-
-## Security Notes
-
-- Do not commit secrets (`.env.local`, tokens).
-- Rotate tokens if exposed.
-- Token persistence currently uses local/bridge storage for UX continuity.
-- Use Home Assistant user permissions scoped to the required entities.
-
-## Troubleshooting
-
-- **Repository on phone cannot reach HA**
-  - Ensure HA URL is reachable from phone and glasses network path.
-  - If running via Vite dev server, keep phone and PC in the same LAN.
-
-- **No rooms loaded / black screen avoided by empty state**
-  - Use `Load rooms from HA` in web UI or `HA Daten neu laden` on glasses root menu.
-  - Check token validity and HA URL.
-
-- **CORS issues in browser**
-  - In local dev, requests are proxied through `/ha` in `vite.config.ts`.
-  - If needed, allow your dev origin in Home Assistant `http.cors_allowed_origins`.

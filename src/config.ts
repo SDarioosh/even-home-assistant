@@ -10,6 +10,7 @@ export const HA_TOKEN_SESSION_STORAGE_KEY = "ha_token_session";
 export const HA_TOKEN_STORAGE_KEY = "ha_token";
 export const APP_STATE_STORAGE_KEY = "lamp_app_state_v1";
 export const INCLUDE_SCENES_STORAGE_KEY = "ha_include_scenes";
+export const DOMAINS_STORAGE_KEY = "ha_domains";
 
 export function saveConfigToBrowserStorage(baseUrl: string, token: string): void {
   localStorage.setItem(BASE_URL_STORAGE_KEY, baseUrl);

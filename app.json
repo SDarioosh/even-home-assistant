@@ -1,25 +1,17 @@
 {
-  "package_id": "com.maik.g2smarthome",
+  "package_id": "com.sdarioosh.g2homeassistant",
   "edition": "202601",
-  "name": "G2 Smarthome Demo",
-  "version": "0.1.0",
-  "min_app_version": "0.1.0",
-  "tagline": "Control local smart lamps from Even G2",
-  "description": "Controls smart lamps in the same local network by calling configurable HTTP endpoints.",
-  "author": "Maik",
+  "name": "Home Assistant",
+  "version": "0.2.0",
+  "min_app_version": "2.2.10",
+  "min_sdk_version": "0.0.16",
   "entrypoint": "index.html",
-  "permissions": {
-    "network": [
-      "evenhub.evenrealities.com",
-      "homeassistant.local",
-      "homeassistant",
-      "192.168.178.154",
-      "192.168.178.164",
-      "localhost",
-      "127.0.0.1"
-    ],
-    "fs": [
-      "./assets"
-    ]
-  }
+  "permissions": [
+    {
+      "name": "network",
+      "desc": "Connect to your own Home Assistant (for example through Nabu Casa) to read and control devices",
+      "whitelist": []
+    }
+  ],
+  "supported_languages": ["en", "de"]
 }
