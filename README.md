@@ -44,6 +44,8 @@ If Home Assistant has the [Music Assistant integration](https://www.home-assista
 - **Move music here:** lists the other speakers that are playing or paused; click one to move its queue to this speaker.
 - **Group speakers:** lists the other speakers with `[x]` for those playing together with this one; click to add or remove a speaker (Home Assistant's `media_player.join` / `unjoin`). The header shows `+n` while grouped. **Leave group** takes this speaker out; on the group's leader it reads **Ungroup all** and splits the whole group.
 
+Rows a speaker can't do (from Home Assistant's `supported_features`) are left out, for example no Next track on a radio-only player. Speakers that can't group, or are unavailable, can't be added to a group.
+
 The Music row needs the token's user to be an administrator, because the app finds the speakers with Home Assistant's template API (like the room import). Turn it off with *Load Music Assistant players* in the phone settings.
 
 ## Setup with Nabu Casa
@@ -90,7 +92,8 @@ This writes `app.local.json` (gitignored) with your HTTPS and WSS origins and bu
 npm install
 npm run mock-ha     # fake Home Assistant on http://127.0.0.1:8123 with sample rooms and devices
 MOCK_HA_FIXTURE=edge npm run mock-ha   # adds a 25-device room, long/non-Latin/duplicate names, a heat/cool thermostat
-MOCK_HA_NO_MUSIC=1 npm run mock-ha     # without Music Assistant (the mock has two players and a library by default)
+MOCK_HA_NO_MUSIC=1 npm run mock-ha     # without Music Assistant (the mock has three speakers and a library by default)
+MOCK_HA_MA_DELAY_MS=4000 npm run mock-ha  # slow Music Assistant actions (the edge fixture also adds a limited and an unavailable speaker)
 npm run dev         # Vite on :3000
 npm run sim         # Even Hub simulator with automation API on :9898
 npm run sim:drive -- shot rooms        # save docs/sim/rooms.png

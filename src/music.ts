@@ -124,7 +124,7 @@ export function nowPlayingLabel(state: string, attributes: Record<string, unknow
   const lower = state.toLowerCase();
   if (lower === "unavailable") return "UNAVAILABLE";
   if (!title) return lower === "playing" ? "PLAYING" : lower === "paused" ? "PAUSED" : lower.toUpperCase().replace(/_/g, " ");
-  const marker = lower === "playing" ? "▶" : lower === "paused" ? "II" : "■";
+  const marker = lower === "playing" || lower === "buffering" ? "▶" : lower === "paused" ? "II" : "■";
   return `${marker} ${artist ? `${title} - ${artist}` : title}`;
 }
 
@@ -197,22 +197,41 @@ export function libraryRequest(entry: string, view: LibraryView, kind: MusicKind
 }
 
 export async function fetchLibrary(conn: Conn, entry: string, view: LibraryView): Promise<MusicItem[]> {
-  const responses = await Promise.all(
+  // Favorites ask several kinds at once; one kind failing (an older Music Assistant without
+  // audiobooks, say) shouldn't hide the rest. Only when every kind fails is it an error.
+  const results = await Promise.allSettled(
     view.kinds.map((kind) => callAction(conn, "music_assistant", "get_library", libraryRequest(entry, view, kind), true, 20000))
   );
+  const failed = results.find((r): r is PromiseRejectedResult => r.status === "rejected");
+  if (failed && results.every((r) => r.status === "rejected")) throw failed.reason;
   const seen = new Set<string>();
-  return responses
-    .flatMap((response) => parseLibrary(response))
+  return results
+    .flatMap((r) => (r.status === "fulfilled" ? parseLibrary(r.value) : []))
     .filter((item) => !seen.has(item.uri) && seen.add(item.uri) !== undefined)
     .slice(0, LIBRARY_LIMIT);
 }
 
-// media_player GROUPING (MediaPlayerEntityFeature). Unknown features mean "assume it can".
-const MEDIA_GROUPING = 524288;
+// MediaPlayerEntityFeature bits for the player screen's rows.
+export const MEDIA_FEATURE = {
+  pause: 1,
+  volumeSet: 4,
+  previous: 16,
+  next: 32,
+  volumeStep: 1024,
+  play: 16384,
+  shuffle: 32768,
+  grouping: 524288,
+} as const;
+
+// True when the player reports any of these features, or reports none at all (then assume it can:
+// hiding a working control is worse than an error toast).
+export function supportsAny(attributes: Record<string, unknown>, bits: number): boolean {
+  const features = attributes.supported_features;
+  return typeof features !== "number" || (features & bits) !== 0;
+}
 
 export function canGroup(attributes: Record<string, unknown>): boolean {
-  const features = attributes.supported_features;
-  return typeof features !== "number" || (features & MEDIA_GROUPING) !== 0;
+  return supportsAny(attributes, MEDIA_FEATURE.grouping);
 }
 
 // The speakers playing together with this one, the group leader first. A speaker on its own
@@ -234,7 +253,7 @@ export function groupLeader(entityId: string, attributes: Record<string, unknown
 }
 
 export function joinRequest(leaderId: string, memberIds: string[]): Record<string, unknown> {
-  return { entity_id: leaderId, group_members: memberIds.filter((m) => m !== leaderId) };
+  return { entity_id: leaderId, group_members: [...new Set(memberIds)].filter((m) => m !== leaderId) };
 }
 
 export function transferRequest(fromEntityId: string, toEntityId: string): Record<string, unknown> {
