@@ -142,6 +142,8 @@ const translations = {
     "menu.allOff": "Alles aus",
     "menu.noArea": "Ohne Raum",
     "toast.allOff": "Alles aus",
+    "menu.prevPage": "‹ Zurueck",
+    "menu.nextPage": "Weiter › ({page})",
     "toast.clickToConfirm": "Nochmal klicken: {action}",
   },
   en: {
@@ -283,6 +285,8 @@ const translations = {
     "menu.allOff": "All off",
     "menu.noArea": "No room",
     "toast.allOff": "All off",
+    "menu.prevPage": "‹ Previous",
+    "menu.nextPage": "More › ({page})",
     "toast.clickToConfirm": "Click again to {action}",
   },
 } as const;

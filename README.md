@@ -29,6 +29,9 @@ _Captured in the Even Hub simulator against the bundled mock Home Assistant._
 - Hidden entities (hidden in Home Assistant's entity settings) and light groups are skipped.
 
 Glasses controls: scroll up/down to move, click to select, double-click to go back (or close the app from the room list).
+Lists longer than 20 rows (the glasses' limit) are split into pages with "More ›" and "‹ Previous" rows.
+
+Commands a device can't do are hidden, based on what Home Assistant reports (for example, no Brighter on an on/off-only light, only the thermostat modes it supports). Thermostat steps stay inside its min/max and also work in heat/cool range mode.
 
 ## Setup with Nabu Casa
 
@@ -73,6 +76,7 @@ This writes `app.local.json` (gitignored) with your HTTPS and WSS origins and bu
 ```bash
 npm install
 npm run mock-ha     # fake Home Assistant on http://127.0.0.1:8123 with sample rooms and devices
+MOCK_HA_FIXTURE=edge npm run mock-ha   # adds a 25-device room, long/non-Latin/duplicate names, a heat/cool thermostat
 npm run dev         # Vite on :3000
 npm run sim         # Even Hub simulator with automation API on :9898
 npm run sim:drive -- shot rooms        # save docs/sim/rooms.png

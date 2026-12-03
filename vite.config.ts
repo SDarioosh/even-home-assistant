@@ -17,6 +17,15 @@ function haDiscoveryPlugin(target: string): Plugin {
 export default defineConfig(({ mode }) => {
   const env = loadEnv(mode, process.cwd(), "");
   const haProxyTarget = env.HA_PROXY_TARGET || env.VITE_HA_BASE_URL || "http://homeassistant.local:8123";
+  // `vite preview` also serves on :3000, where the app expects the /ha proxy.
+  const haProxy = {
+    "/ha": {
+      target: haProxyTarget,
+      changeOrigin: true,
+      secure: true,
+      rewrite: (path: string) => path.replace(/^\/ha/, ""),
+    },
+  };
   return {
     base: "./",
     build: {
@@ -27,19 +36,13 @@ export default defineConfig(({ mode }) => {
       host: true,
       port: 3000,
       strictPort: true,
-      proxy: {
-        "/ha": {
-          target: haProxyTarget,
-          changeOrigin: true,
-          secure: true,
-          rewrite: (path) => path.replace(/^\/ha/, ""),
-        },
-      },
+      proxy: haProxy,
     },
     preview: {
       host: true,
       port: 3000,
       strictPort: true,
+      proxy: haProxy,
     },
   };
 });

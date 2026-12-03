@@ -17,6 +17,8 @@ export function createHaStateSync(options: HaStateSyncOptions) {
   let ws: WebSocket | null = null;
   let wsConnected = false;
   let wsManualClose = false;
+  // A rejected token won't start working by retrying; wait until start() is called again.
+  let authRejected = false;
   let wsReconnectTimer: number | null = null;
   let wsReconnectDelayMs = 1000;
   let fallbackPoller: number | null = null;
@@ -34,7 +36,7 @@ export function createHaStateSync(options: HaStateSyncOptions) {
   function startFallbackPolling(): void {
     if (fallbackPoller !== null) return;
     fallbackPoller = window.setInterval(() => {
-      void options.onFallbackPoll();
+      Promise.resolve(options.onFallbackPoll()).catch((error) => options.onLog(`HA poll failed: ${String(error)}`));
     }, 45000);
   }
 
@@ -61,26 +63,47 @@ export function createHaStateSync(options: HaStateSyncOptions) {
     wsReconnectDelayMs = Math.min(wsReconnectDelayMs * 2, 30000);
   }
 
-  function handleWsStateChanged(event: any): void {
-    const data = event?.data;
-    const entityId = typeof data?.entity_id === "string" ? data.entity_id : data?.new_state?.entity_id;
-    const rawState = data?.new_state?.state;
-    if (typeof entityId !== "string") return;
-    if (!options.getEntityIds().has(entityId)) return;
-    if (typeof rawState !== "string") return;
+  // subscribe_entities sends compressed updates: "a" = full state, "c" = diff ("+" added/changed, "-" removed attrs).
+  // Keep the last known state per entity so diffs can be applied.
+  const known = new Map<string, { state: string; attributes: Record<string, unknown> }>();
 
-    options.onStateChanged(entityId, normalizeEntityState(entityId, rawState, data?.new_state?.attributes));
+  function handleEntitiesEvent(event: any): void {
+    const added = event?.a && typeof event.a === "object" ? event.a : {};
+    for (const [entityId, value] of Object.entries<any>(added)) {
+      const entry = { state: String(value?.s ?? "unknown"), attributes: { ...(value?.a ?? {}) } };
+      known.set(entityId, entry);
+      emit(entityId, entry);
+    }
+    const changed = event?.c && typeof event.c === "object" ? event.c : {};
+    for (const [entityId, diff] of Object.entries<any>(changed)) {
+      const entry = known.get(entityId) ?? { state: "unknown", attributes: {} };
+      if (diff?.["+"]?.s !== undefined) entry.state = String(diff["+"].s);
+      if (diff?.["+"]?.a) Object.assign(entry.attributes, diff["+"].a);
+      for (const key of diff?.["-"]?.a ?? []) delete entry.attributes[key];
+      known.set(entityId, entry);
+      emit(entityId, entry);
+    }
+    const removed = Array.isArray(event?.r) ? event.r : [];
+    for (const entityId of removed) known.delete(entityId);
+  }
+
+  function emit(entityId: string, entry: { state: string; attributes: Record<string, unknown> }): void {
+    if (!options.getEntityIds().has(entityId)) return;
+    options.onStateChanged(entityId, normalizeEntityState(entityId, entry.state, entry.attributes));
   }
 
   function connect(): void {
     const token = options.getToken();
     const wsUrl = getHaWsUrl();
-    if (!token || !wsUrl) return;
+    // An empty entity_ids list would subscribe to every entity in the home.
+    if (!token || !wsUrl || options.getEntityIds().size === 0) return;
     if (ws && (ws.readyState === WebSocket.CONNECTING || ws.readyState === WebSocket.OPEN)) return;
 
+    let socket: WebSocket;
     try {
       wsManualClose = false;
-      ws = new WebSocket(wsUrl);
+      socket = new WebSocket(wsUrl);
+      ws = socket;
     } catch (error) {
       options.onLog(`HA websocket connect error: ${String(error)}`);
       startFallbackPolling();
@@ -88,7 +111,9 @@ export function createHaStateSync(options: HaStateSyncOptions) {
       return;
     }
 
-    ws.onmessage = (message) => {
+    // Handlers of a socket that stop() already replaced must not touch the current one.
+    socket.onmessage = (message) => {
+      if (ws !== socket) return;
       let payload: any;
       try {
         payload = JSON.parse(String(message.data));
@@ -97,7 +122,7 @@ export function createHaStateSync(options: HaStateSyncOptions) {
       }
 
       if (payload?.type === "auth_required") {
-        ws?.send(JSON.stringify({ type: "auth", access_token: token }));
+        socket.send(JSON.stringify({ type: "auth", access_token: token }));
         return;
       }
       if (payload?.type === "auth_ok") {
@@ -105,22 +130,29 @@ export function createHaStateSync(options: HaStateSyncOptions) {
         wsReconnectDelayMs = 1000;
         clearWsReconnectTimer();
         stopFallbackPolling();
-        ws?.send(JSON.stringify({ id: 1, type: "subscribe_events", event_type: "state_changed" }));
+        // Only the app's own entities: a busy home emits far more state_changed events than a phone
+        // on a remote (Nabu Casa) link should have to receive.
+        known.clear();
+        socket.send(
+          JSON.stringify({ id: 1, type: "subscribe_entities", entity_ids: Array.from(options.getEntityIds()) })
+        );
         options.onLog("HA websocket connected");
         return;
       }
       if (payload?.type === "auth_invalid") {
         options.onLog("HA websocket auth invalid");
         wsConnected = false;
+        authRejected = true;
         startFallbackPolling();
         return;
       }
-      if (payload?.type === "event" && payload?.event?.event_type === "state_changed") {
-        handleWsStateChanged(payload.event);
+      if (payload?.type === "event" && payload?.id === 1) {
+        handleEntitiesEvent(payload.event);
       }
     };
 
-    ws.onclose = () => {
+    socket.onclose = () => {
+      if (ws !== socket) return;
       const manual = wsManualClose;
       wsManualClose = false;
       if (wsConnected) options.onLog("HA websocket disconnected");
@@ -128,16 +160,18 @@ export function createHaStateSync(options: HaStateSyncOptions) {
       ws = null;
       if (manual) return;
       startFallbackPolling();
-      scheduleWsReconnect();
+      if (!authRejected) scheduleWsReconnect();
     };
 
-    ws.onerror = () => {
+    socket.onerror = () => {
+      if (ws !== socket) return;
       wsConnected = false;
       startFallbackPolling();
     };
   }
 
   function start(): void {
+    authRejected = false;
     connect();
     if (!wsConnected) {
       startFallbackPolling();
