@@ -14,6 +14,13 @@ import { createServer } from "node:http";
 import { WebSocketServer } from "ws";
 
 const port = Number(process.argv[2] ?? process.env.MOCK_HA_PORT ?? 8123);
+// Failure modes for testing:
+//   MOCK_HA_DELAY_MS=5000   delay every /api/states response (slow remote link)
+//   MOCK_HA_LEGACY=1        reject subscribe_entities like HA before 2022.4
+//   MOCK_HA_SERVICE_STATUS=502  answer service calls with this status (502 = Nabu Casa can't reach HA)
+const delayMs = Number(process.env.MOCK_HA_DELAY_MS ?? 0);
+const legacy = process.env.MOCK_HA_LEGACY === "1";
+const serviceStatus = Number(process.env.MOCK_HA_SERVICE_STATUS ?? 0);
 
 const DIMMABLE = { supported_color_modes: ["brightness"] };
 const ONOFF = { supported_color_modes: ["onoff"] };
@@ -200,6 +207,7 @@ const server = createServer(async (req, res) => {
 
   const stateMatch = /^\/api\/states\/(.+)$/.exec(url.pathname);
   if (stateMatch && req.method === "GET") {
+    if (delayMs) await new Promise((r) => setTimeout(r, delayMs));
     const e = entities.get(decodeURIComponent(stateMatch[1]));
     return e ? send(res, 200, stateObject(e)) : send(res, 404, { message: "Entity not found." });
   }
@@ -208,6 +216,14 @@ const server = createServer(async (req, res) => {
   if (svcMatch && req.method === "POST") {
     const body = await readBody(req);
     console.log(`  service ${svcMatch[1]}.${svcMatch[2]} ${JSON.stringify(body)}`);
+    if (serviceStatus) return send(res, serviceStatus, "Bad Gateway");
+    if (svcMatch[2] === "set_temperature") {
+      const e = entities.get(body.entity_id);
+      const max = e?.attributes.max_temp;
+      if (typeof max === "number" && Number(body.temperature) > max) {
+        return send(res, 400, { message: `Provided temperature ${body.temperature} is not valid. Accepted range is 7 to ${max}` });
+      }
+    }
     applyService(svcMatch[1], svcMatch[2], body);
     return send(res, 200, []);
   }
@@ -233,6 +249,15 @@ wss.on("connection", (ws) => {
       }
       sockets.add(ws);
       ws.send(JSON.stringify({ type: "auth_ok", ha_version: "mock" }));
+      return;
+    }
+    if (msg.type === "ping") {
+      ws.send(JSON.stringify({ id: msg.id, type: "pong" }));
+      return;
+    }
+    if (msg.type !== "ping") console.log(`  ws ${msg.type}`);
+    if (msg.type === "subscribe_entities" && legacy) {
+      ws.send(JSON.stringify({ id: msg.id, type: "result", success: false, error: { code: "unknown_command", message: "Unknown command." } }));
       return;
     }
     if (msg.type === "subscribe_entities") {

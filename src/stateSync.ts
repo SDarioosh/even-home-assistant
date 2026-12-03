@@ -19,6 +19,10 @@ export function createHaStateSync(options: HaStateSyncOptions) {
   let wsManualClose = false;
   // A rejected token won't start working by retrying; wait until start() is called again.
   let authRejected = false;
+  let active = false;
+  let pingTimer: number | null = null;
+  let nextMessageId = 10;
+  let pongHandler: () => void = () => {};
   let wsReconnectTimer: number | null = null;
   let wsReconnectDelayMs = 1000;
   let fallbackPoller: number | null = null;
@@ -87,6 +91,42 @@ export function createHaStateSync(options: HaStateSyncOptions) {
     for (const entityId of removed) known.delete(entityId);
   }
 
+  // Older HA (before 2022.4) has no subscribe_entities; fall back to filtering state_changed ourselves.
+  function handleLegacyStateChanged(event: any): void {
+    const data = event?.data;
+    const entityId = data?.entity_id;
+    const newState = data?.new_state;
+    if (typeof entityId !== "string" || !newState) return;
+    emit(entityId, { state: String(newState.state ?? "unknown"), attributes: newState.attributes ?? {} });
+  }
+
+  function stopPing(): void {
+    if (pingTimer !== null) {
+      window.clearInterval(pingTimer);
+      pingTimer = null;
+    }
+  }
+
+  // Remote links (Nabu Casa, phone sleep) can leave a socket half-open with no close event.
+  // Ping every 30 s and drop the socket if HA doesn't answer, so reconnect and polling kick in.
+  function startPing(socket: WebSocket): void {
+    stopPing();
+    let awaitingPong = false;
+    pingTimer = window.setInterval(() => {
+      if (ws !== socket) return stopPing();
+      if (awaitingPong) {
+        options.onLog("HA websocket stopped answering; reconnecting");
+        stopPing();
+        socket.close();
+        return;
+      }
+      awaitingPong = true;
+      socket.send(JSON.stringify({ id: nextMessageId++, type: "ping" }));
+    }, 30000);
+    pongHandler = () => {
+      awaitingPong = false;
+    };
+  }
   function emit(entityId: string, entry: { state: string; attributes: Record<string, unknown> }): void {
     if (!options.getEntityIds().has(entityId)) return;
     options.onStateChanged(entityId, normalizeEntityState(entityId, entry.state, entry.attributes));
@@ -137,6 +177,7 @@ export function createHaStateSync(options: HaStateSyncOptions) {
           JSON.stringify({ id: 1, type: "subscribe_entities", entity_ids: Array.from(options.getEntityIds()) })
         );
         options.onLog("HA websocket connected");
+        startPing(socket);
         return;
       }
       if (payload?.type === "auth_invalid") {
@@ -146,8 +187,19 @@ export function createHaStateSync(options: HaStateSyncOptions) {
         startFallbackPolling();
         return;
       }
+      if (payload?.type === "pong") {
+        pongHandler();
+        return;
+      }
+      if (payload?.type === "result" && payload?.id === 1 && payload?.success === false) {
+        options.onLog("HA has no subscribe_entities; using state_changed events");
+        socket.send(JSON.stringify({ id: 2, type: "subscribe_events", event_type: "state_changed" }));
+        return;
+      }
       if (payload?.type === "event" && payload?.id === 1) {
         handleEntitiesEvent(payload.event);
+      } else if (payload?.type === "event" && payload?.id === 2) {
+        handleLegacyStateChanged(payload.event);
       }
     };
 
@@ -158,6 +210,7 @@ export function createHaStateSync(options: HaStateSyncOptions) {
       if (wsConnected) options.onLog("HA websocket disconnected");
       wsConnected = false;
       ws = null;
+      stopPing();
       if (manual) return;
       startFallbackPolling();
       if (!authRejected) scheduleWsReconnect();
@@ -171,6 +224,7 @@ export function createHaStateSync(options: HaStateSyncOptions) {
   }
 
   function start(): void {
+    active = true;
     authRejected = false;
     connect();
     if (!wsConnected) {
@@ -179,6 +233,8 @@ export function createHaStateSync(options: HaStateSyncOptions) {
   }
 
   function stop(): void {
+    active = false;
+    stopPing();
     stopFallbackPolling();
     clearWsReconnectTimer();
     if (ws) {
@@ -189,5 +245,12 @@ export function createHaStateSync(options: HaStateSyncOptions) {
     wsConnected = false;
   }
 
-  return { start, stop };
+  // Reconnect with the current URL, token and entity list (after settings or a room reload change them).
+  function restart(): void {
+    if (!active) return;
+    stop();
+    start();
+  }
+
+  return { start, stop, restart };
 }

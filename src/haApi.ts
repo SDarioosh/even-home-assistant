@@ -1,4 +1,5 @@
 import { normalizeEntityState } from "./entityState";
+import { describeHttpError } from "./errors";
 import type { EntityDomain, Lamp, LampCommand, Room } from "./models";
 
 const HA_MDNS_CANDIDATES = [
@@ -287,7 +288,7 @@ ${blocks.join("\n")}
   }, 20000);
 
   if (!response.ok) {
-    throw new Error(`HA template API failed: HTTP ${response.status}`);
+    throw new Error(`HA template API failed: ${await describeHttpError(response)}`);
   }
 
   const raw = (await response.text()).trim();
