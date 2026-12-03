@@ -117,6 +117,7 @@ const translations = {
     "error.timeout": "Zeitueberschreitung zu Home Assistant",
     "error.unreachable": "Home Assistant nicht erreichbar",
     "error.generic": "Home Assistant Fehler",
+    "error.cloudUnavailable": "Home Assistant offline oder Cloud nicht verbunden",
     "cmd.on": "Einschalten",
     "cmd.off": "Ausschalten",
     "cmd.toggle": "Toggle",
@@ -260,6 +261,7 @@ const translations = {
     "error.timeout": "Timeout to Home Assistant",
     "error.unreachable": "Home Assistant unreachable",
     "error.generic": "Home Assistant error",
+    "error.cloudUnavailable": "Home Assistant offline or not connected to cloud",
     "cmd.on": "Turn on",
     "cmd.off": "Turn off",
     "cmd.toggle": "Toggle",
@@ -287,7 +289,7 @@ const translations = {
     "toast.allOff": "All off",
     "menu.prevPage": "‹ Previous",
     "menu.nextPage": "More › ({page})",
-    "toast.clickToConfirm": "Click again to {action}",
+    "toast.clickToConfirm": "Click again: {action}",
   },
 } as const;
 

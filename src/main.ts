@@ -37,7 +37,7 @@ import {
   INCLUDE_SCENES_STORAGE_KEY,
   saveConfigToBrowserStorage,
 } from "./config";
-import { mapHaErrorToUserMessage, toErrorText } from "./errors";
+import { describeHttpError, mapHaErrorToUserMessage, toErrorText } from "./errors";
 import { localizeCommandLabel, t } from "./i18n";
 import {
   createInitialState,
@@ -159,11 +159,28 @@ function hasToken(): boolean {
   return getToken().length > 0;
 }
 
+let lastSyncedConfig = "";
+
 function persistConfigDraft(): void {
   // Persist eagerly so URL/token survive reloads even if user does not press the save button.
   saveConfigToBrowserStorage(getBaseUrl(), getToken());
   void mirrorToBridgeStorage(BASE_URL_STORAGE_KEY, getBaseUrl());
   void mirrorToBridgeStorage(HA_TOKEN_STORAGE_KEY, getToken());
+  // A live WebSocket keeps using the old URL/token until it is reopened.
+  const config = `${getBaseUrl()}\n${getToken()}`;
+  if (config !== lastSyncedConfig) stateSync.restart();
+  lastSyncedConfig = config;
+}
+
+// Device-type choices live in the WebView's storage, which the Even app may clear, so keep a copy
+// in the SDK storage like the URL and token.
+function persistLoadOptions(): void {
+  const includeScenes = dom.includeScenesEl.checked ? "1" : "0";
+  const domains = JSON.stringify(getSelectedDomains(dom));
+  localStorage.setItem(INCLUDE_SCENES_STORAGE_KEY, includeScenes);
+  localStorage.setItem(DOMAINS_STORAGE_KEY, domains);
+  void mirrorToBridgeStorage(INCLUDE_SCENES_STORAGE_KEY, includeScenes);
+  void mirrorToBridgeStorage(DOMAINS_STORAGE_KEY, domains);
 }
 
 async function mirrorToBridgeStorage(key: string, value: string): Promise<void> {
@@ -181,11 +198,22 @@ async function hydrateStorageFromBridge(): Promise<void> {
   // One-time hydration avoids late async reads overriding values while user is already editing fields.
   bridgeStorageHydrated = true;
   try {
-    const [storedBaseUrl, storedToken, storedAppState] = await Promise.all([
+    const [storedBaseUrl, storedToken, storedAppState, storedScenes, storedDomains] = await Promise.all([
       bridge.getLocalStorage(BASE_URL_STORAGE_KEY),
       bridge.getLocalStorage(HA_TOKEN_STORAGE_KEY),
       bridge.getLocalStorage(APP_STATE_STORAGE_KEY),
+      bridge.getLocalStorage(INCLUDE_SCENES_STORAGE_KEY),
+      bridge.getLocalStorage(DOMAINS_STORAGE_KEY),
     ]);
+
+    if (typeof storedScenes === "string" && storedScenes) {
+      dom.includeScenesEl.checked = storedScenes !== "0";
+      localStorage.setItem(INCLUDE_SCENES_STORAGE_KEY, storedScenes);
+    }
+    if (typeof storedDomains === "string" && storedDomains) {
+      localStorage.setItem(DOMAINS_STORAGE_KEY, storedDomains);
+      setSelectedDomains(dom, loadSelectedDomains());
+    }
 
     if (typeof storedBaseUrl === "string" && storedBaseUrl.trim()) {
       dom.baseUrlInput.value = storedBaseUrl.trim().replace(/\/+$/, "");
@@ -533,7 +561,7 @@ async function testHomeAssistantConnection(): Promise<void> {
       headers: { Authorization: `Bearer ${getToken()}` },
       signal: controller.signal,
     });
-    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    if (!response.ok) throw new Error(await describeHttpError(response));
     haReachability = "ok";
     updateHealthState();
     await notifyUser(t("status.haConnectionOk"), t("log.connectionTestOk"), t("toast.haReachable"), 1300);
@@ -653,11 +681,7 @@ async function ensureBridge(options?: { silent?: boolean }): Promise<EvenAppBrid
       const sysType = String(event.sysEvent.eventType ?? "").toUpperCase();
       writeLog(`glasses sysEvent: type=${sysType || "-"}`);
       if (sysType === "DOUBLE_CLICK_EVENT" || sysType === "DOUBLECLICK_EVENT" || sysType === "3") {
-        if (state.glassesMenuLevel === "rooms") {
-          void run(async () => shutdownPageFromGesture());
-          return;
-        }
-        void run(async () => goBackOneLevel());
+        handleDoubleClick();
         return;
       }
     }
@@ -683,28 +707,17 @@ async function ensureBridge(options?: { silent?: boolean }): Promise<EvenAppBrid
     writeLog(`glasses listEvent: index=${index}, item=${itemName || "-"}, type=${String(eventType ?? "undefined")}`);
 
     if (
-      (eventType === OsEventTypeList.DOUBLE_CLICK_EVENT || String(eventType ?? "").toUpperCase() === "DOUBLE_CLICK_EVENT" || String(eventType ?? "") === "3") &&
-      state.glassesMenuLevel === "rooms"
+      eventType === OsEventTypeList.DOUBLE_CLICK_EVENT ||
+      String(eventType ?? "").toUpperCase() === "DOUBLE_CLICK_EVENT" ||
+      String(eventType ?? "") === "3"
     ) {
-      void run(async () => shutdownPageFromGesture());
-      return;
-    }
-    if (
-      (eventType === OsEventTypeList.DOUBLE_CLICK_EVENT || String(eventType ?? "").toUpperCase() === "DOUBLE_CLICK_EVENT" || String(eventType ?? "") === "3") &&
-      state.glassesMenuLevel !== "rooms"
-    ) {
-      void run(async () => goBackOneLevel());
+      handleDoubleClick();
       return;
     }
 
     const eventTypeText = String(eventType ?? "");
     const isClickLike =
-      eventType === OsEventTypeList.CLICK_EVENT ||
-      eventType === OsEventTypeList.DOUBLE_CLICK_EVENT ||
-      eventTypeText === "CLICK_EVENT" ||
-      eventTypeText === "DOUBLE_CLICK_EVENT" ||
-      eventTypeText === "0" ||
-      eventTypeText === "3";
+      eventType === OsEventTypeList.CLICK_EVENT || eventTypeText === "CLICK_EVENT" || eventTypeText === "0";
     // Some runtimes emit undefined event types for click.
     if (eventType === undefined || eventType === null) {
       const fallbackIndex = index >= 0 ? index : 0;
@@ -737,6 +750,37 @@ async function ensureBridge(options?: { silent?: boolean }): Promise<EvenAppBrid
   return bridge;
 }
 
+let lastDoubleClickTs = 0;
+let navBusy = false;
+
+// Some hosts report one double-click as both a sys event and a list event; act on it once.
+// Back/exit must also work while a command is still waiting on a slow connection, so it
+// doesn't go through run()'s busy lock.
+function handleDoubleClick(): void {
+  const now = Date.now();
+  if (now - lastDoubleClickTs < 400) return;
+  lastDoubleClickTs = now;
+  void runNav(async () => {
+    if (state.glassesMenuLevel === "rooms") {
+      await shutdownPageFromGesture();
+      return;
+    }
+    await goBackOneLevel();
+  });
+}
+
+async function runNav(action: () => Promise<void>): Promise<void> {
+  if (navBusy) return;
+  navBusy = true;
+  try {
+    await action();
+  } catch (error) {
+    writeLog(`navigation error: ${toErrorText(error)}`);
+  } finally {
+    navBusy = false;
+  }
+}
+
 async function ensureBridgeSilent(): Promise<void> {
   try {
     await ensureBridge({ silent: true });
@@ -761,12 +805,18 @@ async function autoStartupFlow(): Promise<void> {
     }
   }
 
-  if (!hasRooms(state) && hasBaseUrl() && hasToken()) {
+  const restoredFromStorage = hasRooms(state);
+  if (!restoredFromStorage && hasBaseUrl() && hasToken()) {
     await loadRoomsFromHomeAssistantAction();
   }
 
   if (hasRooms(state) && bridgeReachability === "ok") {
     await deployLampUi();
+  }
+
+  // Saved rooms show instantly; then pick up devices renamed, added or removed in HA since last time.
+  if (restoredFromStorage && hasBaseUrl() && hasToken()) {
+    await loadRoomsFromHomeAssistantAction({ silent: true });
   }
 }
 
@@ -881,7 +931,7 @@ async function executeSelectedCommand(cmd: LampCommand, source: "web" | "glasses
       body: JSON.stringify(request.body),
       signal: controller.signal,
     });
-    const stateText = response.ok ? "OK" : mapHaErrorToUserMessage(`HTTP ${response.status}`);
+    const stateText = response.ok ? "OK" : mapHaErrorToUserMessage(await describeHttpError(response));
     const result = `${lamp.label}: ${cmd.label} -> ${stateText}`;
     writeLog(result);
     setStatus(result);
@@ -890,7 +940,7 @@ async function executeSelectedCommand(cmd: LampCommand, source: "web" | "glasses
       updateHealthState();
       applyOptimisticLampState(lamp, cmd);
       await renderHeaderStatus();
-      void confirmLampStateAfterCommand(lamp);
+      void confirmLampStateAfterCommand(lamp).catch((error) => writeLog(`state check failed: ${toErrorText(error)}`));
     } else {
       haReachability = "bad";
       updateHealthState();
@@ -907,7 +957,7 @@ async function executeSelectedCommand(cmd: LampCommand, source: "web" | "glasses
     setStatus(result);
     showWebFeedback(`${cmd.label}: ${friendly}`, 2200);
     await showHeaderToast(`${cmd.label}: ${friendly}`, 1600);
-    void refreshSelectedLampState(true);
+    void refreshSelectedLampState(true).catch(() => undefined);
   } finally {
     clearTimeout(timeout);
   }
@@ -992,7 +1042,7 @@ async function executeRoomCommand(cmd: LampCommand, source: "web" | "glasses"): 
         body: JSON.stringify(request.body),
         signal: controller.signal,
       });
-      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+      if (!response.ok) throw new Error(await describeHttpError(response));
       return lamps;
     });
     const groups = await Promise.all(requests);
@@ -1060,7 +1110,7 @@ async function executeGlobalAllOff(): Promise<void> {
       writeLog(`trigger[glasses] ${t("menu.allOff")} -> OK (${allLights.length} entities)`);
       setStatus(`${t("menu.allOff")} -> OK`);
     } else {
-      throw new Error(`HTTP ${response.status}`);
+      throw new Error(await describeHttpError(response));
     }
   } catch (error) {
     clearTimeout(timeout);
@@ -1095,6 +1145,17 @@ async function goBackOneLevel(): Promise<void> {
   }
 }
 
+// For risky actions: the first click only arms the action (and says so); a second click within 4 s runs it.
+async function needsSecondClick(key: string, label: string): Promise<boolean> {
+  if (pendingConfirm?.key === key && Date.now() <= pendingConfirm.untilTs) {
+    pendingConfirm = null;
+    return false;
+  }
+  pendingConfirm = { key, untilTs: Date.now() + 4000 };
+  await showHeaderToast(t("toast.clickToConfirm", { action: label }), 4000);
+  return true;
+}
+
 async function handleGlassesSelection(rawIndex: number, itemName: string): Promise<void> {
   if (rawIndex < 0 && !itemName) return;
   const normalizedItemName = itemName === "-" ? "" : itemName;
@@ -1122,6 +1183,8 @@ async function handleGlassesSelection(rawIndex: number, itemName: string): Promi
     }
     // Second-to-last item is "Alles aus" when light rooms are present.
     if (hasLightRooms() && idx === menuItems.length - 2) {
+      // Switching off every light in the house is one stray click away, so ask twice.
+      if (await needsSecondClick("all_off", t("menu.allOff"))) return;
       await executeGlobalAllOff();
       return;
     }
@@ -1180,15 +1243,7 @@ async function handleGlassesSelection(rawIndex: number, itemName: string): Promi
   }
   const cmd = getEntityCommands(getSelectedLamp(state))[idx];
   if (!cmd) return;
-  if (cmd.confirm) {
-    const key = `${state.selectedLampId}:${cmd.id}`;
-    if (pendingConfirm?.key !== key || Date.now() > pendingConfirm.untilTs) {
-      pendingConfirm = { key, untilTs: Date.now() + 4000 };
-      await showHeaderToast(t("toast.clickToConfirm", { action: cmd.label.toLowerCase() }), 4000);
-      return;
-    }
-    pendingConfirm = null;
-  }
+  if (cmd.confirm && (await needsSecondClick(`${state.selectedLampId}:${cmd.id}`, cmd.label))) return;
   await executeSelectedCommand(cmd, "glasses");
 }
 
@@ -1212,7 +1267,7 @@ function applyRooms(nextRooms: Room[], preferredSelection?: { roomId: string; la
   saveAppState();
 }
 
-async function loadRoomsFromHomeAssistantAction(): Promise<void> {
+async function loadRoomsFromHomeAssistantAction(options?: { silent?: boolean }): Promise<void> {
   if (!hasBaseUrl()) {
     haReachability = "bad";
     updateHealthState();
@@ -1241,8 +1296,8 @@ async function loadRoomsFromHomeAssistantAction(): Promise<void> {
   }
 
   try {
-    localStorage.setItem(INCLUDE_SCENES_STORAGE_KEY, dom.includeScenesEl.checked ? "1" : "0");
-    localStorage.setItem(DOMAINS_STORAGE_KEY, JSON.stringify(getSelectedDomains(dom)));
+    persistLoadOptions();
+    const menuBefore = state.glassesUiCreated ? JSON.stringify(getMenuItems()) : "";
     const importedRooms = await loadRoomsFromHomeAssistantApi(getBaseUrl(), token, useHaProxy, {
       domains: getSelectedDomains(dom),
       includeScenes: dom.includeScenesEl.checked,
@@ -1253,6 +1308,13 @@ async function loadRoomsFromHomeAssistantAction(): Promise<void> {
     applyRooms(importedRooms, { roomId: state.selectedRoomId, lampId: state.selectedLampId });
     haReachability = "ok";
     updateHealthState();
+    // The glasses still show the old list; selecting from it would hit the wrong device.
+    if (state.glassesUiCreated) {
+      if (!hasRooms(state) || !getSelectedRoom(state)) setMenuLevel("rooms");
+      if (JSON.stringify(getMenuItems()) !== menuBefore) await renderGlassesMenuUi();
+    }
+    // The entity list changed, so the WebSocket subscription has to be renewed.
+    stateSync.restart();
     const lampCount = importedRooms.reduce((sum, room) => sum + room.lamps.length, 0);
     writeLog(t("log.importedFromHa", { rooms: importedRooms.length, entities: lampCount }));
     if (lampCount === 0) {
@@ -1261,7 +1323,7 @@ async function loadRoomsFromHomeAssistantAction(): Promise<void> {
       return;
     }
     setEmptyHeaderStatus(t("header.rooms.none"));
-    await showHeaderToast(t("status.roomsImported"), 1200);
+    if (!options?.silent) await showHeaderToast(t("status.roomsImported"), 1200);
     setStatus(t("status.roomsImported"));
   } catch (error) {
     const reason = toErrorText(error);
@@ -1327,12 +1389,23 @@ dom.roomSelectEl.addEventListener("change", () => {
   state.selectedLampId = room?.lamps[0]?.id ?? "";
   syncSelectors();
   saveAppState();
+  rerenderGlassesAfterWebSelection();
 });
 
 dom.lampSelectEl.addEventListener("change", () => {
   state.selectedLampId = dom.lampSelectEl.value;
+  refreshWebCommandButtons();
   saveAppState();
+  rerenderGlassesAfterWebSelection();
 });
+
+// The web controls and the glasses share one selection. If the glasses show a room or device
+// list, redraw it so a click on the glasses acts on what is actually displayed.
+function rerenderGlassesAfterWebSelection(): void {
+  if (!state.glassesUiCreated || state.glassesMenuLevel === "rooms") return;
+  menuPage = 0;
+  void runNav(renderGlassesMenuUi);
+}
 
 dom.baseUrlInput.addEventListener("blur", () => {
   dom.baseUrlInput.value = getBaseUrl();
@@ -1354,9 +1427,8 @@ dom.tokenInput.addEventListener("input", () => {
   updateHealthState();
 });
 
-dom.includeScenesEl.addEventListener("change", () => {
-  localStorage.setItem(INCLUDE_SCENES_STORAGE_KEY, dom.includeScenesEl.checked ? "1" : "0");
-});
+dom.includeScenesEl.addEventListener("change", persistLoadOptions);
+dom.domainChecksEl.addEventListener("change", persistLoadOptions);
 
 dom.deployBtn.addEventListener("click", () => run(deployLampUi));
 dom.shutdownBtn.addEventListener("click", () => run(shutdownPage));
@@ -1387,6 +1459,10 @@ dom.discoverBtn.addEventListener("click", () =>
 );
 dom.loadHaBtn.addEventListener("click", () => run(loadRoomsFromHomeAssistantAction));
 dom.loadHaEmptyBtn.addEventListener("click", () => run(loadRoomsFromHomeAssistantAction));
+
+// LAN discovery only helps on the dev server; a packaged app can only reach its whitelisted URL.
+dom.discoverBtn.hidden = !useHaProxy;
+lastSyncedConfig = `${getBaseUrl()}\n${getToken()}`;
 
 const restoredState = restoreAppState();
 if (restoredState) {
