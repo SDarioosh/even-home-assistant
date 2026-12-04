@@ -272,6 +272,9 @@ async function hydrateStorageFromBridge(): Promise<void> {
       favoriteIds = loadFavoriteIds();
       rebuildFavoritesRoom();
       syncSelectors();
+      // The first screen may already be on the glasses without the Favorites row; every row
+      // below it moves down by one, so redraw before a click lands on the wrong room.
+      if (state.glassesUiCreated && state.glassesMenuLevel === "rooms") void runNav(renderGlassesMenuUi);
     }
 
     if (typeof storedMusic === "string" && storedMusic) {
@@ -404,7 +407,7 @@ function updateHealthState(): void {
 
 function syncSelectors(): void {
   renderRoomSelect(dom, state.favoritesRoom ? [state.favoritesRoom, ...state.rooms] : state.rooms, state.selectedRoomId);
-  renderFavoritePicker(dom, state.rooms, favoriteIds);
+  renderFavoritePicker(dom, state.rooms, favoriteIds, t("label.favoritesMissing"));
   renderLampSelect(dom, getSelectedRoom(state), state.selectedLampId);
   refreshWebCommandButtons();
   setSetupStateVisible(dom, !hasRooms(state));
@@ -475,9 +478,16 @@ async function notifyUser(statusText: string, logText: string, toastText: string
 function applyPreferredSelection(preferredRoomId: string, preferredLampId: string): void {
   const room =
     preferredRoomId === FAVORITES_ROOM_ID ? (state.favoritesRoom ?? undefined) : state.rooms.find((x) => x.id === preferredRoomId);
-  if (!room) return;
+  if (!room) {
+    // The room (or the whole Favorites list) the glasses were in is gone: back to the first screen.
+    if (state.glassesMenuLevel === "lamps" || state.glassesMenuLevel === "commands") setMenuLevel("rooms");
+    return;
+  }
   state.selectedRoomId = room.id;
-  state.selectedLampId = room.lamps.find((x) => x.id === preferredLampId)?.id ?? room.lamps[0]?.id ?? "";
+  const lamp = room.lamps.find((x) => x.id === preferredLampId);
+  state.selectedLampId = lamp?.id ?? room.lamps[0]?.id ?? "";
+  // The device the glasses showed commands for is gone: don't let them act on another one.
+  if (!lamp && state.glassesMenuLevel === "commands") setMenuLevel(room.lamps.length > 1 ? "lamps" : "rooms");
 }
 
 function pruneLampCaches(): void {
@@ -1919,12 +1929,17 @@ function saveFavoriteIds(): void {
 // (but kept, so they come back if the device does). If the glasses were showing a favorite that
 // is gone, step back so a click never lands on a different device.
 function rebuildFavoritesRoom(): void {
-  const byEntity = new Map<string, Lamp>();
-  for (const room of state.rooms) for (const lamp of room.lamps) byEntity.set(lamp.pathPrefix, lamp);
-  const lamps = favoriteIds.map((id) => byEntity.get(id)).filter((x): x is Lamp => !!x);
-  const previous = state.favoritesRoom;
+  const byEntity = new Map<string, { lamp: Lamp; room: Room }>();
+  for (const room of state.rooms) for (const lamp of room.lamps) byEntity.set(lamp.pathPrefix, { lamp, room });
+  const found = favoriteIds.map((id) => byEntity.get(id)).filter((x): x is { lamp: Lamp; room: Room } => !!x);
+  // Out of their rooms, two "Ceiling light"s can't be told apart: add the room to repeated names.
+  const counts = new Map<string, number>();
+  for (const { lamp } of found) counts.set(lamp.label, (counts.get(lamp.label) ?? 0) + 1);
+  const lamps = found.map(({ lamp, room }) =>
+    (counts.get(lamp.label) ?? 0) > 1 ? { ...lamp, label: `${lamp.label} (${room.label})` } : lamp
+  );
   state.favoritesRoom = lamps.length > 0 ? { id: FAVORITES_ROOM_ID, label: t("menu.favorites"), lamps } : null;
-  if (state.selectedRoomId !== FAVORITES_ROOM_ID || !previous) return;
+  if (state.selectedRoomId !== FAVORITES_ROOM_ID) return;
   if (!state.favoritesRoom) {
     state.selectedRoomId = state.rooms[0]?.id ?? "";
     state.selectedLampId = state.rooms[0]?.lamps[0]?.id ?? "";

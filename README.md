@@ -15,7 +15,7 @@ _Captured in the Even Hub simulator against the bundled mock Home Assistant._
 ## Features
 
 - Glasses menu: **Rooms → Devices → Commands**. Rooms come from your Home Assistant areas; devices without an area go under "No room".
-- **Favorites:** tick devices (scenes and scripts too) under *Favorites* in the phone settings, and a **Favorites (n)** row leads the first screen on the glasses. It lists those devices with their state; a click opens a device's commands, or runs a scene or script straight away. Favorites are saved on the phone, kept when a device disappears from Home Assistant and shown again when it comes back.
+- **Favorites:** tick devices (scenes and scripts too) under *Favorites* in the phone settings, and a **Favorites (n)** row leads the first screen on the glasses. It lists those devices with their state; a click opens a device's commands, or runs a scene or script straight away. Favorites are saved on the phone, kept when a device disappears from Home Assistant (listed under *Not loaded* in the settings, so you can still untick them) and shown again when it comes back. Favorites with the same name get their room added, for example "Ceiling light (Kitchen)".
 - Device types (pick which ones to load in the phone settings):
   - Lights: on, off, toggle, brighter, dimmer
   - Switches and on/off helpers: on, off, toggle

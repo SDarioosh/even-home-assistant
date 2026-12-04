@@ -198,7 +198,7 @@ export function renderRoomSelect(dom: WebDom, rooms: Room[], selectedRoomId: str
 }
 
 // One checkbox per device (scenes and scripts too), grouped by room.
-export function renderFavoritePicker(dom: WebDom, rooms: Room[], favoriteIds: string[]): void {
+export function renderFavoritePicker(dom: WebDom, rooms: Room[], favoriteIds: string[], missingLabel: string): void {
   const el = dom.favoriteChecksEl;
   el.innerHTML = "";
   if (rooms.length === 0) {
@@ -227,6 +227,27 @@ export function renderFavoritePicker(dom: WebDom, rooms: Room[], favoriteIds: st
     }
     el.appendChild(group);
   }
+  // Favorites that weren't loaded (removed from HA, or their device type is switched off) stay
+  // saved; list them so they can still be unticked.
+  const loaded = new Set(rooms.flatMap((room) => room.lamps.map((lamp) => lamp.pathPrefix)));
+  const missing = favoriteIds.filter((id) => !loaded.has(id));
+  if (missing.length === 0) return;
+  const group = document.createElement("fieldset");
+  group.className = "favorite-room";
+  const legend = document.createElement("legend");
+  legend.textContent = missingLabel;
+  group.appendChild(legend);
+  for (const id of missing) {
+    const label = document.createElement("label");
+    label.className = "switch-line";
+    const box = document.createElement("input");
+    box.type = "checkbox";
+    box.dataset.entity = id;
+    box.checked = true;
+    label.append(box, ` ${id}`);
+    group.appendChild(label);
+  }
+  el.appendChild(group);
 }
 
 export function renderLampSelect(dom: WebDom, room: Room | undefined, selectedLampId: string): void {
