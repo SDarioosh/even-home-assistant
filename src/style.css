@@ -492,6 +492,21 @@ pre {
   margin-bottom: 4px;
 }
 
+.favorite-room {
+  border: none;
+  margin: 0 0 8px;
+  padding: 0;
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(170px, 1fr));
+  gap: 2px 12px;
+}
+
+.favorite-room legend {
+  font-weight: 600;
+  padding: 0;
+  margin-bottom: 2px;
+}
+
 .origin-hint code {
   word-break: break-all;
 }

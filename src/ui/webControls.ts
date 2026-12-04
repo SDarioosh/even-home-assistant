@@ -14,6 +14,7 @@ export type WebDom = {
   loadHaEmptyBtn: HTMLButtonElement;
   includeScenesEl: HTMLInputElement;
   includeMusicEl: HTMLInputElement;
+  favoriteChecksEl: HTMLDivElement;
   domainChecksEl: HTMLDivElement;
   baseUrlInput: HTMLInputElement;
   tokenInput: HTMLInputElement;
@@ -73,6 +74,14 @@ export function initWebUi(app: HTMLDivElement): WebDom {
       </section>
 
       <details class="control-panel">
+        <summary>${t("section.favorites")}</summary>
+        <div class="control-body">
+          <p class="muted">${t("label.favoritesHint")}</p>
+          <div id="favorite-checks" class="favorite-checks"></div>
+        </div>
+      </details>
+
+      <details class="control-panel">
         <summary>${t("section.control")}</summary>
         <div class="control-body">
           <div id="setup-state" class="empty-state hidden">
@@ -111,6 +120,7 @@ export function initWebUi(app: HTMLDivElement): WebDom {
     loadHaEmptyBtn: mustQuery<HTMLButtonElement>("#btn-load-ha-empty"),
     includeScenesEl: mustQuery<HTMLInputElement>("#include-scenes"),
     includeMusicEl: mustQuery<HTMLInputElement>("#include-music"),
+    favoriteChecksEl: mustQuery<HTMLDivElement>("#favorite-checks"),
     domainChecksEl: mustQuery<HTMLDivElement>("#domain-checks"),
     baseUrlInput: mustQuery<HTMLInputElement>("#base-url"),
     tokenInput: mustQuery<HTMLInputElement>("#ha-token"),
@@ -185,6 +195,59 @@ export function renderRoomSelect(dom: WebDom, rooms: Room[], selectedRoomId: str
     dom.roomSelectEl.appendChild(option);
   }
   dom.roomSelectEl.value = selectedRoomId;
+}
+
+// One checkbox per device (scenes and scripts too), grouped by room.
+export function renderFavoritePicker(dom: WebDom, rooms: Room[], favoriteIds: string[], missingLabel: string): void {
+  const el = dom.favoriteChecksEl;
+  el.innerHTML = "";
+  if (rooms.length === 0) {
+    const p = document.createElement("p");
+    p.className = "muted";
+    p.textContent = t("empty.noRoomsWeb");
+    el.appendChild(p);
+    return;
+  }
+  const selected = new Set(favoriteIds);
+  for (const room of rooms) {
+    const group = document.createElement("fieldset");
+    group.className = "favorite-room";
+    const legend = document.createElement("legend");
+    legend.textContent = room.label;
+    group.appendChild(legend);
+    for (const lamp of room.lamps) {
+      const label = document.createElement("label");
+      label.className = "switch-line";
+      const box = document.createElement("input");
+      box.type = "checkbox";
+      box.dataset.entity = lamp.pathPrefix;
+      box.checked = selected.has(lamp.pathPrefix);
+      label.append(box, ` ${lamp.label}`);
+      group.appendChild(label);
+    }
+    el.appendChild(group);
+  }
+  // Favorites that weren't loaded (removed from HA, or their device type is switched off) stay
+  // saved; list them so they can still be unticked.
+  const loaded = new Set(rooms.flatMap((room) => room.lamps.map((lamp) => lamp.pathPrefix)));
+  const missing = favoriteIds.filter((id) => !loaded.has(id));
+  if (missing.length === 0) return;
+  const group = document.createElement("fieldset");
+  group.className = "favorite-room";
+  const legend = document.createElement("legend");
+  legend.textContent = missingLabel;
+  group.appendChild(legend);
+  for (const id of missing) {
+    const label = document.createElement("label");
+    label.className = "switch-line";
+    const box = document.createElement("input");
+    box.type = "checkbox";
+    box.dataset.entity = id;
+    box.checked = true;
+    label.append(box, ` ${id}`);
+    group.appendChild(label);
+  }
+  el.appendChild(group);
 }
 
 export function renderLampSelect(dom: WebDom, room: Room | undefined, selectedLampId: string): void {

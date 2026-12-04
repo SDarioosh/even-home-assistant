@@ -105,7 +105,9 @@ if (process.env.MOCK_HA_FIXTURE === "edge") {
     ["switch.dup_b", "Lamp", "2-Car Garage", "on", {}],
     ["climate.hall", "Hall heat pump", "Hall", "heat_cool", { target_temp_low: 19, target_temp_high: 24, min_temp: 16, max_temp: 30, supported_features: 2, hvac_modes: ["off", "heat_cool"] }],
     ["fan.bathroom", "Bathroom fan", "Hall", "off", { supported_features: 0 }],
-    ["light.porch", "Porch light", "Hall", "unavailable", DIMMABLE]
+    ["light.porch", "Porch light", "Hall", "unavailable", DIMMABLE],
+    // Same name as the living room's ceiling light: tells the two apart in Favorites.
+    ["light.kitchen_ceiling", "Ceiling light", "Kitchen", "off", DIMMABLE]
   );
 }
 
