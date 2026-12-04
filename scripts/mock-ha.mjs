@@ -103,7 +103,7 @@ if (process.env.MOCK_HA_FIXTURE === "edge") {
     ["light.jp_2", "寝室の照明", "寝室", "off", DIMMABLE],
     ["switch.dup_a", "Lamp", "2-Car Garage", "off", {}],
     ["switch.dup_b", "Lamp", "2-Car Garage", "on", {}],
-    ["climate.hall", "Hall heat pump", "Hall", "heat_cool", { target_temp_low: 19, target_temp_high: 24, min_temp: 16, max_temp: 30, supported_features: 2, hvac_modes: ["off", "heat_cool"] }],
+    ["climate.hall", "Hall heat pump", "Hall", "heat_cool", { target_temp_low: 19, target_temp_high: 24, current_temperature: 22.5, min_temp: 16, max_temp: 30, supported_features: 2, hvac_modes: ["off", "heat_cool"] }],
     ["fan.bathroom", "Bathroom fan", "Hall", "off", { supported_features: 0 }],
     ["light.porch", "Porch light", "Hall", "unavailable", DIMMABLE],
     // Same name as the living room's ceiling light: tells the two apart in Favorites.
@@ -172,10 +172,18 @@ function applyService(domain, service, data) {
     switch (service) {
       case "turn_on":
         if (domain === "scene" || domain === "script") break;
+        if (domain === "light" && e.attributes.supported_color_modes?.includes("brightness")) {
+          // Like HA: a step down to 0% switches the light off.
+          const pct = Math.round(((e.state === "on" ? e.attributes.brightness ?? 255 : 0) / 255) * 100);
+          const next = data.brightness_pct ?? (data.brightness_step_pct !== undefined ? pct + data.brightness_step_pct : pct || 100);
+          if (next <= 0) setState(e, "off", { brightness: null });
+          else setState(e, "on", { brightness: Math.round((Math.min(100, next) / 100) * 255) });
+          break;
+        }
         setState(e, domain === "media_player" ? "playing" : "on");
         break;
       case "turn_off":
-        setState(e, "off");
+        setState(e, "off", domain === "light" ? { brightness: null } : {});
         break;
       case "toggle":
         setState(e, e.state === "on" ? "off" : "on");
@@ -272,7 +280,7 @@ const server = createServer(async (req, res) => {
     if (String(body.template ?? "").includes("integration_entities('music_assistant')")) {
       const players = noMusic
         ? []
-        : maPlayers.map((id) => entities.get(id)).map((e) => ({ entity_id: e.id, name: e.name, area: e.area ?? "", entry: MA_ENTRY }));
+        : maPlayers.map((id) => entities.get(id)).map((e) => ({ entity_id: e.id, name: e.name, area: e.area ?? "", entry: MA_ENTRY, state: e.state }));
       cors(res);
       res.writeHead(200, { "Content-Type": "text/plain" });
       res.end(JSON.stringify(players));
@@ -290,6 +298,8 @@ const server = createServer(async (req, res) => {
       temperature: e.attributes.temperature ?? null,
       target_temp_low: e.attributes.target_temp_low ?? null,
       target_temp_high: e.attributes.target_temp_high ?? null,
+      current_temperature: e.attributes.current_temperature ?? null,
+      brightness: e.attributes.brightness ?? null,
       current_position: e.attributes.current_position ?? null,
       supported_features: e.attributes.supported_features ?? null,
       hvac_modes: e.attributes.hvac_modes ?? null,

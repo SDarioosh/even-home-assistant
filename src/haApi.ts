@@ -217,9 +217,10 @@ export async function fetchLampState(
   token: string,
   isLocalDev: boolean,
   lamp: Lamp
-): Promise<string> {
+): Promise<string | null> {
+  // null when HA didn't answer: keep showing the last known state rather than "UNKNOWN".
   const result = await fetchEntityState(baseUrl, token, isLocalDev, lamp.pathPrefix);
-  if (!result) return "UNKNOWN";
+  if (!result) return null;
   return normalizeEntityState(lamp.pathPrefix, result.state, result.attributes);
 }
 
@@ -240,6 +241,8 @@ function templateBlockForDomain(domain: EntityDomain, areaExpr: string): string 
   "temperature": e.attributes.temperature if e.attributes.temperature is defined else none,
   "target_temp_low": e.attributes.target_temp_low if e.attributes.target_temp_low is defined else none,
   "target_temp_high": e.attributes.target_temp_high if e.attributes.target_temp_high is defined else none,
+  "current_temperature": e.attributes.current_temperature if e.attributes.current_temperature is defined else none,
+  "brightness": e.attributes.brightness if e.attributes.brightness is defined else none,
   "current_position": e.attributes.current_position if e.attributes.current_position is defined else none,
   "supported_features": e.attributes.supported_features if e.attributes.supported_features is defined else none,
   "hvac_modes": e.attributes.hvac_modes | list if e.attributes.hvac_modes is defined else none,

@@ -1,13 +1,10 @@
 import type { Lamp, MenuLevel, Room } from "./models";
 import { t } from "./i18n";
 
+// Shorten the room name, not the summary, when the row is too long.
 function formatRoomListItem(label: string, summary: string): string {
   if (!summary) return label;
-  const maxChars = 24;
-  const safeSummary = summary.slice(0, 9);
-  const maxLabelChars = Math.max(6, maxChars - safeSummary.length - 3);
-  const shortLabel = label.length > maxLabelChars ? `${label.slice(0, maxLabelChars - 3)}...` : label;
-  return `${shortLabel} (${safeSummary})`;
+  return fitRow(label, ` (${truncateItem(summary, 24)})`);
 }
 
 export function getGlassesMenuItems(
@@ -38,8 +35,7 @@ export function getGlassesMenuItems(
       const state = lampStateLabel(x).trim();
       if (!state) return x.label;
       // Shorten the name, not the state, when the row is too long.
-      const suffix = ` [${state}]`;
-      return `${truncateItem(x.label, 63 - utf8.encode(suffix).length)}${suffix}`;
+      return fitRow(x.label, ` [${state}]`);
     });
     return [...roomActions, ...lampItems];
   }
@@ -75,11 +71,27 @@ const PAGE_SIZE = 18;
 const MAX_ITEM_BYTES = 63;
 const utf8 = new TextEncoder();
 
-export function truncateItem(text: string, maxBytes = MAX_ITEM_BYTES): string {
-  if (utf8.encode(text).length <= maxBytes) return text;
+// A row is also limited by the display: about 56 Latin letters fit, and CJK characters are about
+// twice as wide. Past that the host clips the row mid-letter, which can cut off a state suffix.
+const MAX_ROW_WIDTH = 54;
+
+function displayWidth(text: string): number {
+  let width = 0;
+  for (const ch of text) width += (ch.codePointAt(0) ?? 0) >= 0x2e80 ? 2 : 1;
+  return width;
+}
+
+export function truncateItem(text: string, maxBytes = MAX_ITEM_BYTES, maxWidth = MAX_ROW_WIDTH): string {
+  const fits = (x: string) => utf8.encode(x).length <= maxBytes && displayWidth(x) <= maxWidth;
+  if (fits(text)) return text;
   const chars = Array.from(text);
-  while (chars.length > 0 && utf8.encode(`${chars.join("")}…`).length > maxBytes) chars.pop();
+  while (chars.length > 0 && !fits(`${chars.join("")}…`)) chars.pop();
   return `${chars.join("").trimEnd()}…`;
+}
+
+// "<name><suffix>", shortening the name so the suffix (a state, a count) always stays visible.
+export function fitRow(name: string, suffix: string): string {
+  return `${truncateItem(name, MAX_ITEM_BYTES - utf8.encode(suffix).length, MAX_ROW_WIDTH - displayWidth(suffix))}${suffix}`;
 }
 
 export type MenuSlot = number | "prev" | "next";

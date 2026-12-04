@@ -14,6 +14,7 @@ import {
   getGlassesMenuItems as buildMenuItems,
   pageMenuItems,
   resolveMenuIndex as resolveMenuIndexFromEvent,
+  fitRow,
   truncateItem,
 } from "./menu";
 import {
@@ -68,6 +69,7 @@ import {
   FAVORITES_STORAGE_KEY,
   saveConfigToBrowserStorage,
 } from "./config";
+import { isOnLabel } from "./entityState";
 import { describeHttpError, mapHaErrorToUserMessage, toErrorText } from "./errors";
 import { localizeCommandLabel, t } from "./i18n";
 import {
@@ -126,6 +128,9 @@ let emptyHeaderStatus = t("header.rooms.none");
 let bridgeReachability: "ok" | "bad" | "unknown" = "unknown";
 let glassesReachability: "ok" | "bad" | "unknown" = "unknown";
 let haReachability: "ok" | "bad" | "unknown" = "unknown";
+// The last room load failed: the glasses show saved states, say so, and retry on their own.
+let haOffline = false;
+let offlineRetryTimer: number | null = null;
 let suppressCommandSelectionUntilTs = 0;
 let suppressListEventUntilTs = 0;
 let lastKnownListIndex = 0;
@@ -459,10 +464,14 @@ function isLampUnavailable(lamp: Lamp): boolean {
   return getLampStateLabel(state, lamp) === "UNAVAILABLE";
 }
 
-function mergeInitialEntityStates(rooms: Room[]): void {
+// A fresh import from HA replaces the cached states (else rows show the last session's states
+// until the room is opened); saved rooms only fill in states the cache doesn't have.
+function mergeInitialEntityStates(rooms: Room[], fresh: boolean): void {
   for (const room of rooms) {
     for (const lamp of room.lamps) {
-      if (!state.lampStateCache[lamp.pathPrefix] && lamp.initialState) {
+      if (!lamp.initialState) continue;
+      const pending = state.pendingExpectedState[lamp.pathPrefix];
+      if (fresh ? !pending || Date.now() > pending.untilTs : !state.lampStateCache[lamp.pathPrefix]) {
         state.lampStateCache[lamp.pathPrefix] = lamp.initialState;
       }
     }
@@ -501,8 +510,18 @@ function pruneLampCaches(): void {
 function getHeaderText(): string {
   if (isMusicLevel()) return getMusicHeaderText();
   if (!hasRooms(state)) return emptyHeaderStatus;
-  if (state.glassesMenuLevel === "rooms") return t("header.rooms.available", { count: state.rooms.length });
-  if (state.glassesMenuLevel === "lamps") return t("header.lamps.forRoom", { room: getSelectedRoom(state)?.label ?? "-" });
+  if (state.glassesMenuLevel === "rooms") {
+    if (haOffline) return t("header.rooms.offline");
+    const lights = state.rooms.flatMap((room) => room.lamps.filter((lamp) => getLampDomain(lamp) === "light"));
+    if (lights.length === 0) return t("header.rooms.home");
+    const on = lights.filter((lamp) => isOnLabel(getLampStateLabel(state, lamp))).length;
+    return on > 0 ? t("header.rooms.lightsOn", { count: on }) : t("header.rooms.lightsOff");
+  }
+  if (state.glassesMenuLevel === "lamps") {
+    const room = getSelectedRoom(state);
+    const summary = room ? getRoomLampSummary(room) : "";
+    return truncateItem(`${room?.label ?? "-"}${summary ? ` | ${summary}` : ""}`, 58);
+  }
   const selectedLamp = getSelectedLamp(state);
   if (selectedLamp && isActionDomain(getLampDomain(selectedLamp))) return t("header.commands.forScene", { lamp: selectedLamp.label });
   return t("header.commands.forLamp", {
@@ -575,7 +594,7 @@ function applyLampStateSample(entityId: string, normalizedState: string): boolea
     return true;
   }
 
-  if (normalizedState === pending.expected) {
+  if (normalizedState === pending.expected || normalizedState.startsWith(`${pending.expected} `)) {
     delete state.pendingExpectedState[entityId];
     state.lampStateCache[entityId] = normalizedState;
     saveAppState();
@@ -589,7 +608,7 @@ async function refreshSelectedLampState(updateHeader = false): Promise<void> {
   const lamp = getSelectedLamp(state);
   if (!lamp) return;
   const next = await fetchLampState(getBaseUrl(), getToken(), useHaProxy, lamp);
-  applyLampStateSample(lamp.pathPrefix, next);
+  if (next) applyLampStateSample(lamp.pathPrefix, next);
   if (updateHeader && state.glassesMenuLevel === "commands") {
     await renderHeaderStatus();
   }
@@ -601,7 +620,7 @@ async function refreshRoomLampStates(): Promise<void> {
   await Promise.all(
     room.lamps.map(async (lamp) => {
       const next = await fetchLampState(getBaseUrl(), getToken(), useHaProxy, lamp);
-      applyLampStateSample(lamp.pathPrefix, next);
+      if (next) applyLampStateSample(lamp.pathPrefix, next);
     })
   );
 }
@@ -677,6 +696,7 @@ async function confirmLampStateAfterCommand(lamp: Lamp): Promise<void> {
   for (const waitMs of waits) {
     await new Promise((resolve) => window.setTimeout(resolve, waitMs));
     const sample = await fetchLampState(getBaseUrl(), getToken(), useHaProxy, lamp);
+    if (!sample) continue;
     const applied = applyLampStateSample(lamp.pathPrefix, sample);
     if (applied && state.glassesMenuLevel === "commands") {
       await renderHeaderStatus();
@@ -697,7 +717,6 @@ function scheduleUiRefreshFromStateEvent(entityId: string): void {
   if (state.glassesMenuLevel === "lamps") {
     const room = getSelectedRoom(state);
     if (!room || !room.lamps.some((x) => x.pathPrefix === entityId)) return;
-    return;
   }
   if (state.glassesMenuLevel === "commands") {
     const current = getSelectedLamp(state);
@@ -706,11 +725,8 @@ function scheduleUiRefreshFromStateEvent(entityId: string): void {
   if (uiRefreshTimer !== null) return;
   uiRefreshTimer = window.setTimeout(() => {
     uiRefreshTimer = null;
-    if (state.glassesMenuLevel === "lamps") {
-      void renderGlassesMenuUi();
-      return;
-    }
-    if (state.glassesMenuLevel === "commands" && !isHeaderToastActive()) {
+    // Rebuilding the device list would move the cursor to the top: update the header's summary only.
+    if ((state.glassesMenuLevel === "lamps" || state.glassesMenuLevel === "commands") && !isHeaderToastActive()) {
       void renderHeaderStatus();
     }
   }, 120);
@@ -901,9 +917,10 @@ async function autoStartupFlow(): Promise<void> {
     await loadRoomsFromHomeAssistantAction();
   }
 
-  if ((hasRooms(state) || visibleMusicPlayers().length > 0) && bridgeReachability === "ok") {
-    await deployLampUi();
-  }
+  // Deploy even with nothing loaded: the glasses then say what is missing and offer a retry,
+  // instead of staying blank.
+  if (!hasBaseUrl() || !hasToken()) setEmptyHeaderStatus(t("header.setup"));
+  if (bridgeReachability === "ok") await deployLampUi();
 
   // Saved rooms show instantly; then pick up devices renamed, added or removed in HA since last time.
   if (restoredFromStorage && hasBaseUrl() && hasToken()) {
@@ -911,14 +928,21 @@ async function autoStartupFlow(): Promise<void> {
   }
 }
 
+// What a room row says after its name: lights on, the state of a room's only device, or how many
+// devices are on. Unavailable devices don't count, and a room where all are unavailable says so.
 function getRoomLampSummary(room: Room): string {
-  const lightLamps = room.lamps.filter((lamp) => getLampDomain(lamp) === "light");
+  if (isSceneRoom(room)) return String(room.lamps.length);
+  const reachable = room.lamps.filter((lamp) => !isLampUnavailable(lamp));
+  if (reachable.length === 0) return t("summary.unavailable");
+  const lightLamps = reachable.filter((lamp) => getLampDomain(lamp) === "light");
   if (lightLamps.length > 0) {
-    const total = lightLamps.length;
-    const on = lightLamps.reduce((count, lamp) => count + (getLampStateLabel(state, lamp) === "ON" ? 1 : 0), 0);
-    return `${on}/${total} on`;
+    const on = lightLamps.filter((lamp) => isOnLabel(getLampStateLabel(state, lamp))).length;
+    return t("summary.lightsOn", { on, total: lightLamps.length });
   }
-  return String(room.lamps.length);
+  const labels = reachable.map((lamp) => getLampStateLabel(state, lamp));
+  if (labels.length === 1) return labels[0] === "UNKNOWN" ? "" : labels[0].replace(/ \(.*\)$/, "").toLowerCase();
+  const active = labels.filter((x) => isOnLabel(x) || /^(OPEN|UNLOCKED|PLAYING)/.test(x)).length;
+  return active > 0 ? t("summary.active", { count: active }) : t("summary.allOff");
 }
 
 // The rows after the rooms on the first screen, in order; "Reload HA data" always comes last.
@@ -936,7 +960,7 @@ function getMenuItems(): string[] {
   const selectedRoom = getSelectedRoom(state);
   const globalActions = getRootTail()
     .filter((x) => x !== "refresh")
-    .map((x) => (x === "music" ? `${t("menu.music")} (${visibleMusicPlayers().length})` : t("menu.allOff")));
+    .map((x) => (x === "music" ? musicRowLabel() : t("menu.allOff")));
   const items = buildMenuItems(
     state.rooms,
     state.glassesMenuLevel,
@@ -951,6 +975,11 @@ function getMenuItems(): string[] {
   // Favorites lead the first screen, so the most used devices are one click away.
   if (state.glassesMenuLevel === "rooms" && state.favoritesRoom) {
     items.unshift(`${t("menu.favorites")} (${state.favoritesRoom.lamps.length})`);
+  }
+  // Offline, a retry goes first: a redraw puts the cursor there, so retrying again is one click.
+  if (state.glassesMenuLevel === "rooms" && haOffline) {
+    if (hasRooms(state)) items.unshift(t("menu.retry"));
+    else items[0] = t("menu.retry"); // in place of "No rooms loaded"; a click there retries too
   }
   return items;
 }
@@ -1311,9 +1340,21 @@ async function handleGlassesSelection(rawIndex: number, itemName: string): Promi
       await openMusic();
       return;
     }
-    const head = state.favoritesRoom ? 1 : 0;
-    const room = head && idx === 0 ? state.favoritesRoom : state.rooms[idx - head];
-    if (!room) return;
+    const retryRow = haOffline && hasRooms(state);
+    if (retryRow && idx === 0) {
+      await loadRoomsFromHomeAssistantAction();
+      await renderGlassesMenuUi();
+      return;
+    }
+    const head = (retryRow ? 1 : 0) + (state.favoritesRoom ? 1 : 0);
+    const room = state.favoritesRoom && idx === head - 1 ? state.favoritesRoom : state.rooms[idx - head];
+    if (!room) {
+      // The "No rooms loaded" row: retry, like the row below it.
+      if (hasRooms(state)) return;
+      await loadRoomsFromHomeAssistantAction();
+      await renderGlassesMenuUi();
+      return;
+    }
     state.selectedRoomId = room.id;
     state.selectedLampId = room.lamps[0]?.id ?? "";
     syncSelectors();
@@ -1387,6 +1428,13 @@ function saveMusicPlayers(): void {
   );
   localStorage.setItem(MUSIC_PLAYERS_STORAGE_KEY, serialized);
   void mirrorToBridgeStorage(MUSIC_PLAYERS_STORAGE_KEY, serialized);
+}
+
+// "Music (1 playing)" once a speaker is known to play, else the number of speakers.
+function musicRowLabel(): string {
+  const players = visibleMusicPlayers();
+  const playing = players.filter((p) => (musicPlayerStates[p.entityId]?.state ?? p.state) === "playing").length;
+  return `${t("menu.music")} (${playing > 0 ? t("music.playingCount", { count: playing }) : players.length})`;
 }
 
 function visibleMusicPlayers(): MusicPlayer[] {
@@ -1463,8 +1511,7 @@ function getMusicMenuItems(): string[] {
       return visibleMusicPlayers().map((p) => {
         const label = musicStateLabel(p.entityId);
         if (!label) return p.name;
-        const suffix = ` [${label}]`;
-        return `${truncateItem(p.name, 63 - new TextEncoder().encode(suffix).length)}${suffix}`;
+        return fitRow(p.name, ` [${label}]`);
       });
     case "music_player":
       return musicShownActions.map((a) => a.label);
@@ -1952,7 +1999,7 @@ function rebuildFavoritesRoom(): void {
   }
 }
 
-function applyRooms(nextRooms: Room[], preferredSelection?: { roomId: string; lampId: string }): void {
+function applyRooms(nextRooms: Room[], preferredSelection?: { roomId: string; lampId: string }, fresh = false): void {
   const supportedRooms = nextRooms
     .map((room) => ({
       ...room,
@@ -1960,7 +2007,7 @@ function applyRooms(nextRooms: Room[], preferredSelection?: { roomId: string; la
     }))
     .filter((room) => room.lamps.length > 0);
   setRoomsState(state, supportedRooms);
-  mergeInitialEntityStates(supportedRooms);
+  mergeInitialEntityStates(supportedRooms, fresh);
   rebuildFavoritesRoom();
   if (preferredSelection) {
     applyPreferredSelection(preferredSelection.roomId, preferredSelection.lampId);
@@ -2011,8 +2058,9 @@ async function loadRoomsFromHomeAssistantAction(options?: { silent?: boolean }):
       scriptsGroupLabel: t("menu.scriptsGroup"),
       noAreaLabel: t("menu.noArea"),
     });
-    applyRooms(importedRooms, { roomId: state.selectedRoomId, lampId: state.selectedLampId });
+    applyRooms(importedRooms, { roomId: state.selectedRoomId, lampId: state.selectedLampId }, true);
     await refreshMusicPlayers(token);
+    setOffline(false);
     haReachability = "ok";
     updateHealthState();
     // The glasses still show the old list; selecting from it would hit the wrong device.
@@ -2043,11 +2091,33 @@ async function loadRoomsFromHomeAssistantAction(options?: { silent?: boolean }):
     const friendly = mapHaErrorToUserMessage(reason);
     haReachability = "bad";
     updateHealthState();
+    const wasOffline = haOffline;
     setEmptyHeaderStatus(t("toast.errorPrefix", { text: friendly }));
     writeLog(`HA import failed: ${reason}`);
     setStatus(t("status.haLoadFailed"));
-    await showHeaderToast(t("toast.errorPrefix", { text: friendly }), 2200);
+    setOffline(true);
+    // A background retry that fails again has nothing new to say.
+    if (!wasOffline || !options?.silent) await showHeaderToast(t("toast.errorPrefix", { text: friendly }), 2200);
   }
+}
+
+// While HA can't be reached, the first screen says so and leads with a "Retry connection" row,
+// and the app tries again every 30 s until a load works.
+function setOffline(offline: boolean): void {
+  if (offlineRetryTimer !== null) window.clearTimeout(offlineRetryTimer);
+  offlineRetryTimer = null;
+  const changed = haOffline !== offline;
+  haOffline = offline;
+  if (offline) {
+    offlineRetryTimer = window.setTimeout(() => {
+      offlineRetryTimer = null;
+      if (!haOffline) return;
+      // Busy with something else: try again next round rather than dropping the retries.
+      if (isBusy) setOffline(true);
+      else void run(() => loadRoomsFromHomeAssistantAction({ silent: true }));
+    }, 30000);
+  }
+  if (changed && state.glassesUiCreated && state.glassesMenuLevel === "rooms") void runNav(renderGlassesMenuUi);
 }
 
 async function deployLampUi(): Promise<void> {
@@ -2057,7 +2127,6 @@ async function deployLampUi(): Promise<void> {
   setMenuLevel("rooms");
   await renderGlassesMenuUi();
   if (!hasRooms(state) && visibleMusicPlayers().length === 0) {
-    setEmptyHeaderStatus(t("header.rooms.none"));
     writeLog(t("log.noRoomsLoaded"));
     setStatus(t("status.noRoomsLoaded"));
     return;
