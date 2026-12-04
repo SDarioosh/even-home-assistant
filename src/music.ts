@@ -9,6 +9,8 @@ export type MusicPlayer = {
   name: string;
   area: string;
   entry: string;
+  // State when the players were loaded, for the Music row; the player screens read it fresh.
+  state?: string;
 };
 
 export type MusicKind = "playlist" | "album" | "artist" | "radio" | "track" | "podcast" | "audiobook";
@@ -47,7 +49,8 @@ export const MUSIC_PLAYERS_TEMPLATE = `{% set ns = namespace(items=[]) %}
   "entity_id": e,
   "name": state_attr(e, 'friendly_name') or e,
   "area": area_name(e) or "",
-  "entry": config_entry_id(e) or ""
+  "entry": config_entry_id(e) or "",
+  "state": states(e)
 } ] %}
 {% endfor %}
 {{ ns.items | tojson }}`;
@@ -72,6 +75,7 @@ export function parseMusicPlayers(text: string): MusicPlayer[] {
       name,
       area: typeof o.area === "string" ? o.area : "",
       entry: typeof o.entry === "string" ? o.entry : "",
+      state: typeof o.state === "string" ? o.state : undefined,
     });
   }
   players.sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: "base" }));

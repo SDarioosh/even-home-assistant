@@ -8,9 +8,17 @@ export function normalizeEntityState(entityId: string, rawState: unknown, attrib
     const low = attributes?.target_temp_low;
     const high = attributes?.target_temp_high;
     const mode = state === "heat_cool" ? "HEAT/COOL" : state.toUpperCase().replace(/_/g, " ");
-    if (typeof target === "number") return `${mode} ${formatNumber(target)}°`;
-    if (typeof low === "number" && typeof high === "number") return `${mode} ${formatNumber(low)}-${formatNumber(high)}°`;
-    return mode;
+    // The room temperature goes after the target, so "HEAT 21° (20.5°)" reads as set vs. now.
+    const current = attributes?.current_temperature;
+    const now = typeof current === "number" && state !== "off" ? ` (${formatNumber(current)}°)` : "";
+    if (typeof target === "number") return `${mode} ${formatNumber(target)}°${now}`;
+    if (typeof low === "number" && typeof high === "number") return `${mode} ${formatNumber(low)}-${formatNumber(high)}°${now}`;
+    return `${mode}${now}`;
+  }
+  if (domain === "light" && state === "on") {
+    // HA reports brightness as 0-255; dimmable lights show it as a percentage.
+    const brightness = attributes?.brightness;
+    if (typeof brightness === "number" && brightness > 0) return `ON ${Math.max(1, Math.round((brightness / 255) * 100))}%`;
   }
   if (domain === "cover") {
     const pos = attributes?.current_position;
@@ -21,4 +29,9 @@ export function normalizeEntityState(entityId: string, rawState: unknown, attrib
 
 function formatNumber(value: number): string {
   return Number.isInteger(value) ? String(value) : value.toFixed(1);
+}
+
+// "ON 70%" (a dimmed light) still counts as on.
+export function isOnLabel(label: string): boolean {
+  return label === "ON" || label.startsWith("ON ");
 }

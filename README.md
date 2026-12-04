@@ -8,7 +8,7 @@ Forked from [maik353-debug/even-home-assistant](https://github.com/maik353-debug
 
 | Rooms | Room | Thermostat | Unlock asks twice |
 |---|---|---|---|
-| ![Rooms](docs/sim/01-rooms.png) | ![Bedroom](docs/sim/02-bedroom.png) | ![Thermostat](docs/sim/05-thermostat-warmer.png) | ![Unlock](docs/sim/09-unlock-confirm.png) |
+| ![Rooms](docs/sim/01-rooms.png) | ![Bedroom](docs/sim/02-bedroom.png) | ![Thermostat](docs/sim/29-thermostat-room-temp.png) | ![Unlock](docs/sim/09-unlock-confirm.png) |
 
 _Captured in the Even Hub simulator against the bundled mock Home Assistant._
 
@@ -25,13 +25,15 @@ _Captured in the Even Hub simulator against the bundled mock Home Assistant._
   - Thermostats: warmer/cooler by one degree, heat, cool, auto, off
   - Media players: play/pause, next track, volume up/down, off
   - Scenes and scripts: listed in their own groups, and a click runs them
-- Room actions for lights (all on, all off, brighter, dimmer) and a global **All off** for lights.
+- Room actions for lights (all on, all off, brighter, dimmer) and a global **All lights off** (asks for a second click).
+- States at a glance: the first screen's header says how many lights are on, and each room row says how many of its lights are on (`Bedroom (1/2 on)`), the state of its only device (`Entrance (locked)`), or how many devices are on. Dimmed lights show their brightness (`ON 35%`) and thermostats show the room temperature next to the target (`HEAT 21° (20.5°)`). The Music row says how many speakers are playing.
 - Live state through the Home Assistant WebSocket, with polling as a fallback.
+- **Offline:** if Home Assistant can't be reached, the header reads "Offline | showing saved states", a **Retry connection** row comes first, and the app retries on its own every 30 seconds. Saved states stay on screen instead of turning into UNKNOWN. With nothing saved yet (first run), the glasses show the error and a retry row rather than a blank screen; without a URL or token they say to set them in the Even app.
 - Hidden entities (hidden in Home Assistant's entity settings) and light groups are skipped.
 - **Music Assistant** (see below): a **Music** row on the first screen.
 
 Glasses controls: scroll up/down to move, click to select, double-click to go back (or close the app from the room list).
-Lists longer than 20 rows (the glasses' limit) are split into pages with "More ›" and "‹ Previous" rows.
+Lists longer than 20 rows (the glasses' limit) are split into pages with "More ›" and "‹ Previous" rows. Long names are shortened so that a row's state always stays visible.
 
 Commands a device can't do are hidden, based on what Home Assistant reports (for example, no Brighter on an on/off-only light, only the thermostat modes it supports). Thermostat steps stay inside its min/max and also work in heat/cool range mode.
 
