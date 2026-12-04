@@ -13,6 +13,7 @@ export const INCLUDE_SCENES_STORAGE_KEY = "ha_include_scenes";
 export const DOMAINS_STORAGE_KEY = "ha_domains";
 export const INCLUDE_MUSIC_STORAGE_KEY = "ha_include_music";
 export const MUSIC_PLAYERS_STORAGE_KEY = "ha_music_players";
+export const FAVORITES_STORAGE_KEY = "ha_favorites";
 
 export function saveConfigToBrowserStorage(baseUrl: string, token: string): void {
   localStorage.setItem(BASE_URL_STORAGE_KEY, baseUrl);

@@ -65,11 +65,13 @@ import {
   INCLUDE_SCENES_STORAGE_KEY,
   INCLUDE_MUSIC_STORAGE_KEY,
   MUSIC_PLAYERS_STORAGE_KEY,
+  FAVORITES_STORAGE_KEY,
   saveConfigToBrowserStorage,
 } from "./config";
 import { describeHttpError, mapHaErrorToUserMessage, toErrorText } from "./errors";
 import { localizeCommandLabel, t } from "./i18n";
 import {
+  FAVORITES_ROOM_ID,
   createInitialState,
   getLampStateLabel,
   getSelectedLamp,
@@ -91,6 +93,7 @@ import {
   getSelectedDomains,
   initWebUi,
   renderCommandButtons,
+  renderFavoritePicker,
   renderLampSelect,
   renderRoomSelect,
   setBusy as setBusyUi,
@@ -130,6 +133,8 @@ let lastListIndexChangeTs = 0;
 let lastUndefinedClickDispatchTs = 0;
 let pendingConfirm: { key: string; untilTs: number } | null = null;
 let menuPage = 0;
+// Entity ids of the devices on the Favorites list, in the order they were ticked.
+let favoriteIds: string[] = loadFavoriteIds();
 
 // Music Assistant: its players (kept between runs), the one open on the glasses, and what it shows.
 let musicPlayers: MusicPlayer[] = loadSavedMusicPlayers();
@@ -261,6 +266,13 @@ async function hydrateStorageFromBridge(): Promise<void> {
         bridge.getLocalStorage(INCLUDE_MUSIC_STORAGE_KEY),
         bridge.getLocalStorage(MUSIC_PLAYERS_STORAGE_KEY),
       ]);
+    const storedFavorites = await bridge.getLocalStorage(FAVORITES_STORAGE_KEY);
+    if (typeof storedFavorites === "string" && storedFavorites && favoriteIds.length === 0) {
+      localStorage.setItem(FAVORITES_STORAGE_KEY, storedFavorites);
+      favoriteIds = loadFavoriteIds();
+      rebuildFavoritesRoom();
+      syncSelectors();
+    }
 
     if (typeof storedMusic === "string" && storedMusic) {
       dom.includeMusicEl.checked = storedMusic !== "0";
@@ -391,7 +403,8 @@ function updateHealthState(): void {
 }
 
 function syncSelectors(): void {
-  renderRoomSelect(dom, state.rooms, state.selectedRoomId);
+  renderRoomSelect(dom, state.favoritesRoom ? [state.favoritesRoom, ...state.rooms] : state.rooms, state.selectedRoomId);
+  renderFavoritePicker(dom, state.rooms, favoriteIds);
   renderLampSelect(dom, getSelectedRoom(state), state.selectedLampId);
   refreshWebCommandButtons();
   setSetupStateVisible(dom, !hasRooms(state));
@@ -414,7 +427,8 @@ function getEntityCommands(lamp: Lamp | undefined): LampCommand[] {
 }
 
 function getRoomCommands(room: Room | undefined): LampCommand[] {
-  if (!room) return [];
+  // Room-wide light actions would act on an arbitrary mix of favorites, so the list has none.
+  if (!room || room.id === FAVORITES_ROOM_ID) return [];
   const domains = new Set(room.lamps.map((lamp) => getLampDomain(lamp)));
   return ROOM_COMMANDS.filter((cmd) => {
     if (!cmd.domains || cmd.domains.length === 0) return true;
@@ -459,7 +473,8 @@ async function notifyUser(statusText: string, logText: string, toastText: string
 }
 
 function applyPreferredSelection(preferredRoomId: string, preferredLampId: string): void {
-  const room = state.rooms.find((x) => x.id === preferredRoomId);
+  const room =
+    preferredRoomId === FAVORITES_ROOM_ID ? (state.favoritesRoom ?? undefined) : state.rooms.find((x) => x.id === preferredRoomId);
   if (!room) return;
   state.selectedRoomId = room.id;
   state.selectedLampId = room.lamps.find((x) => x.id === preferredLampId)?.id ?? room.lamps[0]?.id ?? "";
@@ -912,7 +927,7 @@ function getMenuItems(): string[] {
   const globalActions = getRootTail()
     .filter((x) => x !== "refresh")
     .map((x) => (x === "music" ? `${t("menu.music")} (${visibleMusicPlayers().length})` : t("menu.allOff")));
-  return buildMenuItems(
+  const items = buildMenuItems(
     state.rooms,
     state.glassesMenuLevel,
     selectedRoom,
@@ -923,6 +938,11 @@ function getMenuItems(): string[] {
     getRoomLampSummary,
     globalActions
   );
+  // Favorites lead the first screen, so the most used devices are one click away.
+  if (state.glassesMenuLevel === "rooms" && state.favoritesRoom) {
+    items.unshift(`${t("menu.favorites")} (${state.favoritesRoom.lamps.length})`);
+  }
+  return items;
 }
 
 async function renderGlassesMenuUi(): Promise<void> {
@@ -1281,7 +1301,8 @@ async function handleGlassesSelection(rawIndex: number, itemName: string): Promi
       await openMusic();
       return;
     }
-    const room = state.rooms[idx];
+    const head = state.favoritesRoom ? 1 : 0;
+    const room = head && idx === 0 ? state.favoritesRoom : state.rooms[idx - head];
     if (!room) return;
     state.selectedRoomId = room.id;
     state.selectedLampId = room.lamps[0]?.id ?? "";
@@ -1877,6 +1898,45 @@ async function handleMusicSelection(idx: number): Promise<void> {
   }
 }
 
+// ---- Favorites ----
+
+function loadFavoriteIds(): string[] {
+  try {
+    const parsed: unknown = JSON.parse(localStorage.getItem(FAVORITES_STORAGE_KEY) ?? "[]");
+    return Array.isArray(parsed) ? [...new Set(parsed.filter((x): x is string => typeof x === "string"))] : [];
+  } catch {
+    return [];
+  }
+}
+
+function saveFavoriteIds(): void {
+  const serialized = JSON.stringify(favoriteIds);
+  localStorage.setItem(FAVORITES_STORAGE_KEY, serialized);
+  void mirrorToBridgeStorage(FAVORITES_STORAGE_KEY, serialized);
+}
+
+// Rebuild the Favorites list from the loaded rooms. Favorites that HA no longer has are skipped
+// (but kept, so they come back if the device does). If the glasses were showing a favorite that
+// is gone, step back so a click never lands on a different device.
+function rebuildFavoritesRoom(): void {
+  const byEntity = new Map<string, Lamp>();
+  for (const room of state.rooms) for (const lamp of room.lamps) byEntity.set(lamp.pathPrefix, lamp);
+  const lamps = favoriteIds.map((id) => byEntity.get(id)).filter((x): x is Lamp => !!x);
+  const previous = state.favoritesRoom;
+  state.favoritesRoom = lamps.length > 0 ? { id: FAVORITES_ROOM_ID, label: t("menu.favorites"), lamps } : null;
+  if (state.selectedRoomId !== FAVORITES_ROOM_ID || !previous) return;
+  if (!state.favoritesRoom) {
+    state.selectedRoomId = state.rooms[0]?.id ?? "";
+    state.selectedLampId = state.rooms[0]?.lamps[0]?.id ?? "";
+    if (!isMusicLevel() && state.glassesMenuLevel !== "rooms") setMenuLevel("rooms");
+    return;
+  }
+  if (!lamps.some((x) => x.id === state.selectedLampId)) {
+    state.selectedLampId = lamps[0].id;
+    if (state.glassesMenuLevel === "commands") setMenuLevel("lamps");
+  }
+}
+
 function applyRooms(nextRooms: Room[], preferredSelection?: { roomId: string; lampId: string }): void {
   const supportedRooms = nextRooms
     .map((room) => ({
@@ -1886,6 +1946,7 @@ function applyRooms(nextRooms: Room[], preferredSelection?: { roomId: string; la
     .filter((room) => room.lamps.length > 0);
   setRoomsState(state, supportedRooms);
   mergeInitialEntityStates(supportedRooms);
+  rebuildFavoritesRoom();
   if (preferredSelection) {
     applyPreferredSelection(preferredSelection.roomId, preferredSelection.lampId);
   }
@@ -2066,6 +2127,21 @@ dom.tokenInput.addEventListener("input", () => {
 });
 
 dom.includeScenesEl.addEventListener("change", persistLoadOptions);
+dom.favoriteChecksEl.addEventListener("change", (event) => {
+  const box = event.target as HTMLInputElement;
+  const id = box.dataset.entity;
+  if (!id) return;
+  favoriteIds = box.checked ? [...favoriteIds.filter((x) => x !== id), id] : favoriteIds.filter((x) => x !== id);
+  saveFavoriteIds();
+  rebuildFavoritesRoom();
+  renderRoomSelect(dom, state.favoritesRoom ? [state.favoritesRoom, ...state.rooms] : state.rooms, state.selectedRoomId);
+  renderLampSelect(dom, getSelectedRoom(state), state.selectedLampId);
+  refreshWebCommandButtons();
+  saveAppState();
+  if (!state.glassesUiCreated || isMusicLevel()) return;
+  // The glasses show the first screen or the Favorites list: redraw it so rows match what a click does.
+  if (state.glassesMenuLevel === "rooms" || state.selectedRoomId === FAVORITES_ROOM_ID) void runNav(renderGlassesMenuUi);
+});
 dom.includeMusicEl.addEventListener("change", () => {
   persistLoadOptions();
   if (!state.glassesUiCreated) return;
