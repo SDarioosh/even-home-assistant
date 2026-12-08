@@ -49,7 +49,8 @@ network.whitelist = [url.origin, wsOrigin];
 writeFileSync("app.local.json", `${JSON.stringify(manifest, null, 2)}\n`);
 console.log(`network whitelist: ${network.whitelist.join(", ")}`);
 
-const run = (cmd, args) => execFileSync(cmd, args, { stdio: "inherit" });
+// On Windows npx and npm are .cmd shims, which Node only starts through a shell.
+const run = (cmd, args) => execFileSync(cmd, args, { stdio: "inherit", shell: process.platform === "win32" });
 run("npx", ["vite", "build"]);
 run("npx", ["evenhub", "pack", "app.local.json", "dist", "--output", "home-assistant.ehpk"]);
 console.log("Built home-assistant.ehpk");
